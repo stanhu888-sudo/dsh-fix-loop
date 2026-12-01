@@ -1,0 +1,9 @@
+node_modules/
+lib/
+*.log
+.env
+.env.local
+.DS_Store
+/cordis.patch.local.yml
+bench/ab/.runtime/
+.tmp-package-verify/
