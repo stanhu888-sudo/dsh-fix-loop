@@ -1,37 +1,24 @@
 # dsh-fix-loop
 
-面向 **DeepSeek Harness (DSH)** 的**零运行时依赖单工具自愈闭环插件**，专注打磨 `offload_fix_loop`。
+面向 **DeepSeek Harness (DSH)** 的**零运行时依赖、零工具、单 Agent 轮间修复闭环插件**。
 
-通过内置零依赖 `StateGraph` 确定性状态机、前置条件驱动的上下文收敛、只读父前缀 KV Cache 复用、事务性回滚与 DSH 官方 `fs/observed` 观测同步，把高频的多轮「跑检查 → 查报错 → 改多文件 → 复测」修复循环从主会话卸载出去，同时把常驻工具 Schema 与静态提示的前缀税压到最低。
+不拆主/子 Agent、不注册额外工具、不注入 System Prompt（**+0 静态前缀税**，首轮请求与无插件完全一致），直接附着在同一个 Agent 的连续对话与同一份 KV Cache 上，通过 DSH 官方 `tools/result`、`agent/pre-step` 和 `session/event` 钩子在 **自由 ReAct ⇄ 修复状态机** 之间无感切换。
 
-## 核心设计
+## 工作机制
 
-1. **单工具极简前缀**：只向 DSH 注册 `offload_fix_loop` 一个工具及两段静态启动提示（不注册其他低频工具，不篡改运行期 System Prompt，100% 保护 DeepSeek Prefix KV Cache）。
-2. **前置条件驱动的上下文收敛**：
-   - **三元模型**：可编辑 `targetFiles` + 机械写保护的只读 `referenceFiles`（配置/契约/调用方测试）+ 0-LLM 2-hop 导入图展开的 `expandedContextFiles`。
-   - **两层 `discover_targets`**：Layer 1 纯确定性 0-LLM 解析（支持调用脚本/manifest/常见错误栈/TS 路径别名/薄 Barrel），仅在零栈黑盒报错且 Layer 1 无法定位时触发 Layer 2（最多 1 次有界 JSON 选文件调用）。
-   - **按需反馈边（`needFiles`）**：补丁节点若发现缺少必要文件，可通过 `needFiles` 或 Direct Edit Mode 下的未加载 `read` 调用回到 0-LLM 文件装载节点补齐，无需猜改。
-   - **不可修复快速止损**：0-LLM 环境/缺失工具链前置检测 + 补丁节点主动 `handoffReason` 交还控制权，避免在测试/环境问题上空转。
-3. **只读父上下文继承 + 原生 `edit` 模式**：默认开启 `inheritParentContext: true`，复用父会话完全一致的 `system + tools + derivedMessages` 前缀（统一路由至 DeepSeek-V4.1-Flash，`reasoningEffort: low`，不设 `max_tokens`），直接拦截原生 `edit` 调用并执行事务落盘、测试文件保护、失败回滚与 `fs/observed` CAS 同步。
-4. **官方 `tools/post-execute` 路由与失败缓存**：在主会话运行 `node --test`、`pnpm test`、`pytest`、`node check.js` 等命令（含 PowerShell 复合包装命令）发现失败时，原样保留终端输出并递送精准 `additionalContexts` 路由提示；通过 60s TTL 的 `RecentFailedCheckCache` 复用首轮完整失败输出，任意文件写操作立即失效。
-
-## 使用模式
-
-- **`mode: "repair"`（传入 `commands` 时默认）**：先运行或复用检查，失败时进入隔离自愈闭环，全部通过后交付回执与快照 diff。
-- **`mode: "verify"`（传入 `preset` 或 `affected: true` 时默认）**：仅执行验证并交付结构化回执，零子模型调用、零文件写入。
-- **`mode: "change"`**：在基线已通过的前提下按 `goal` 与可选 `fileOperations`（`create`/`delete`/`rename`）执行受检查保护的事务性修改。
-- **项目预设（`.dsh-fix-loop.json` / `.dsh-offload.json`）**：优先读取项目根目录 `.dsh-fix-loop.json`，不存在时自动回退兼容 `.dsh-offload.json`：
-
-```json
-{
-  "presets": {
-    "check": ["pnpm run typecheck", "pnpm test", "pnpm run build"]
-  }
-}
-```
-
-- **pnpm Workspace 影响面验收（`affected: true`）**：根据 Git 暂存、工作区和未跟踪改动沿 pnpm 依赖图按拓扑顺序验收受影响包。
-- **任务中途自动修复（`[offload-repair]`）**：在用户消息首行写 `[offload-repair]`，任务中途若出现直接验证失败，插件会在下一次模型请求前自动执行一次受策略保护的 `offload_fix_loop`。
+1. **常规工作零打扰**：日常问答、写文档、开发新功能时状态机保持空闲，不增加任何工具 Schema、系统提示或额外模型调用。
+2. **验证失败自动 0-LLM 预装（Transition A）**：
+   - 当 Agent 通过 DSH 的 `pwsh` 或 `bash` 运行独立验证命令（如 `node --test`、`pnpm test`、`pytest`、`node check.js`）并失败时，状态机激活。
+   - 输出被截断或经已知的日志裁剪后缀（如 `2>&1 | Select-Object -Last 120`）处理时，插件通过原 DSH shell 在原工作目录复跑检查并提取失败断言。含切目录、多段语句或其他管道的命令，由 Agent 通过 DSH 按原命令验证。
+   - 纯 0-LLM 确定性定位受牵连的实现文件、只读参考文件（如自定义检查脚本与 manifest）及失败测试上下文；如检测到明确环境/依赖/权限/外部服务错误则直接快停提示。
+   - 通过 `matchSessionKnownSources` 回放当前会话已有的 `read` / `write` / `edit` 与历史预装内容并与磁盘逐字节校验，**跳过已在上下文中保持最新版本的完整文件**，避免重复发文件。
+   - 对新预装的可编辑源码同步发出 DSH 官方 `fs/observed` 事件，让 Agent 在下一轮直接并行 `edit`，省去多轮串行 `read`。
+3. **编辑落地自动复测（Transition B）**：
+   - Agent 完成一批文件编辑后，`agent/pre-step` 通过 DSH 自动重跑当前检查，复用原 shell、工作目录和执行选项。每次跟踪一项检查，其他检查的结果不影响当前目标。
+     - **当前检查通过**。确认原检查的退出状态为 `0` 且无失败信号后结束闭环。自动复测通过时附带 PASS 回执。
+     - **仍有失败**：返回失败数变化与剩余失败断言增量；若一轮编辑后失败数未下降，自动执行一次 0-LLM 2-hop 导入图 / 符号声明展开补齐更深层上下文。
+     - **复测未完成**。把超时或执行器的结果交回 Agent，由 Agent 在 DSH 中确认检查结果。
+4. **安全边界**：始终在工作区物理路径内运行、不自动修改测试文件、检测到只读提示（如“只检查不要修改代码”）时自动跳过、单轮用户请求结束（`turn/end`）或达到最大自动复测次数后自动重置为空闲。
 
 ## 安装与使用
 
@@ -50,19 +37,9 @@ dsh plugin --profile <your-profile> add /绝对路径/dsh-fix-loop
 
 | 字段 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `registerTools` | `true` | 是否向 DSH 注册 `offload_fix_loop` 工具与失败路由器 |
-| `delegateOnFailingCheck` | `true` | 在静态启动提示中引导主 Agent 尽早将失败检查委托给 `offload_fix_loop` |
-| `checkHistory` | `false` | 是否开启会话内检查记录通知（实验功能） |
-| `showStats` | `true` | 是否在报告末尾附带迭代与耗时统计 |
-| `llm.provider` | 自动继承/检测 DeepSeek | 可选 DSH 内部 provider 路由（模型统一为 `deepseek-flash`） |
-| `llm.reasoningEffort` | `'low'` | Flash 思考强度（默认 `low`，不设 `max_tokens`） |
-| `llm.endpoint` | 无 | 可选 OpenAI-Compatible 端点（`baseUrl`、`apiKey`、`model`） |
-| `fixLoop.maxIterations` | `5` | `offload_fix_loop` 最大串行修复迭代轮次（上限 8） |
-| `fixLoop.checkTimeoutMs` | `120000` | 单条校验命令超时（ms） |
-| `fixLoop.llmTimeoutMs` | `65000` | 单次 Flash 补丁生成超时（ms） |
-| `fixLoop.focusedLlmTimeoutMs` | `40000` | Focused 单模块模式下单次 Flash 调用超时（ms）；较慢路由可调大 |
-| `fixLoop.timeoutMs` | `240000` | 单次 `offload_fix_loop` 总超时（ms） |
-| `fixLoop.inheritParentContext` | `true` | 只读继承父会话前缀，吃满 Prefix KV Cache |
+| `enabled` | `true` | 是否启用单 Agent 轮间修复闭环状态机 |
+| `checkTimeoutMs` | `60000` | 单次自动验证命令的超时时间（ms，下限 5000） |
+| `maxAutoVerifyCycles` | `5` | 单轮用户请求内连续自动复测的最大次数（范围 1..10，上限 10） |
 
 ---
 

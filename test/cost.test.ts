@@ -1,8 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import type { LlmTokenUsage } from '../src/llm/client.js'
-import { OFFPEAK_RMB_PER_M, costBreakdown, costCny, mergeUsage } from '../src/metrics/cost.js'
+import { OFFPEAK_RMB_PER_M, costBreakdown, costCny, mergeUsage, type TokenUsage } from '../src/metrics/cost.js'
 
-function usage(inputTokens: number, cacheReadTokens: number, outputTokens: number, reasoningTokens = 0): LlmTokenUsage {
+function usage(inputTokens: number, cacheReadTokens: number, outputTokens: number, reasoningTokens = 0): TokenUsage {
   return { inputTokens, cacheReadTokens, outputTokens, reasoningTokens }
 }
 
@@ -11,9 +10,9 @@ function usage(inputTokens: number, cacheReadTokens: number, outputTokens: numbe
  * `tokens.{input,cache,output}` as recorded, and the `costCny` the original script produced.
  * Pinning real rows keeps this formula tied to the published tables in HANDOFF §4.
  */
-const RECORDED: ReadonlyArray<{ readonly row: string; readonly usage: LlmTokenUsage; readonly costCny: number }> = [
+const RECORDED: ReadonlyArray<{ readonly row: string; readonly usage: TokenUsage; readonly costCny: number }> = [
   {
-    row: 'live-server S1 offload',
+    row: 'live-server S1 plugin',
     usage: usage(11390, 19328, 1870, 337),
     costCny: 0.01926,
   },
@@ -28,7 +27,7 @@ const RECORDED: ReadonlyArray<{ readonly row: string; readonly usage: LlmTokenUs
     costCny: 0.04856,
   },
   {
-    row: 'migrate M3 offload',
+    row: 'migrate M3 plugin',
     usage: usage(4373, 41088, 864, 161),
     costCny: 0.00865,
   },

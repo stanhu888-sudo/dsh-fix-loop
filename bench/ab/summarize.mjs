@@ -194,46 +194,36 @@ if (pairedWall.length) {
   emit(`- paired median cost Δ: ${median(pairedCost).toFixed(1)}% over ${pairedCost.length} pairs`)
 }
 
+const isTriggered = (row) => Boolean(row.pluginTriggered ?? (row.arm !== 'bare' && (row.noticeRequests ?? 0) > 0))
+
 emit('')
 emit('## Integrity')
 const passed = rows.filter((row) => row.passed).length
 emit(`- independent check passed: ${passed} / ${rows.length}`)
 emit(`- runs that edited a test file: ${rows.filter((row) => row.testsTouched > 0).length}`)
-emit(`- ${BASE} arm never called the plugin: ${rows.filter((row) => row.arm === BASE).every((row) => !row.usedOffload)}`)
-emit(`- ${TREATMENT} arm called it in every run: ${rows.filter((row) => row.arm === TREATMENT).every((row) => row.usedOffload)}`)
-emit(`- ${TREATMENT} arm trigger rate: ${rows.filter((row) => row.arm === TREATMENT && row.usedOffload).length} / ${rows.filter((row) => row.arm === TREATMENT).length}`)
+emit(`- ${BASE} arm never triggered the plugin: ${rows.filter((row) => row.arm === BASE).every((row) => !isTriggered(row))}`)
+emit(`- ${TREATMENT} arm triggered in every run: ${rows.filter((row) => row.arm === TREATMENT).every(isTriggered)}`)
+emit(`- ${TREATMENT} arm trigger rate: ${rows.filter((row) => row.arm === TREATMENT && isTriggered(row)).length} / ${rows.filter((row) => row.arm === TREATMENT).length}`)
 emit(`- requests per run: ${rows.map((row) => row.requests).join(', ')} (all accounted for by the per-run logs)`)
 emit(`- cache hit rate per run: ${rows.map((row) => `${(row.cacheHitRate * 100).toFixed(1)}%`).join(', ')}`)
 emit(`- runs below the n=6 supplementary floor: ${ARMS.filter((arm, i) => counts[i] < 6).join(', ') || 'none'}`)
 
-const offloadIndex = (row) => row.toolNames.findIndex((name) => name.startsWith('offload_')) + 1
-
-if (TREATMENT.startsWith('natural')) {
+if (TREATMENT.startsWith('natural') || TREATMENT === 'fix-loop') {
   const naturalRows = rows.filter((row) => row.arm === TREATMENT)
-  const triggered = naturalRows.filter((row) => row.usedOffload)
-  const idle = naturalRows.filter((row) => !row.usedOffload)
+  const triggered = naturalRows.filter(isTriggered)
+  const idle = naturalRows.filter((row) => !isTriggered(row))
   const bareWall = stats(BASE, (row) => row.wallS)
   const bareCost = stats(BASE, (row) => row.costCny)
   emit('')
-  emit(`## Track B — natural trigger and zero-regression overhead (${BASE} vs ${TREATMENT})`)
+  emit(`## Natural trigger and zero-regression overhead (${BASE} vs ${TREATMENT})`)
   emit()
   emit(`- trigger rate: ${triggered.length} / ${naturalRows.length} (${((100 * triggered.length) / naturalRows.length).toFixed(0)}%)`)
   if (naturalRows.some((row) => typeof row.noticeRequests === 'number')) {
     const notified = naturalRows.filter((row) => row.noticeRequests > 0)
-    const notifiedDelegated = notified.filter((row) => row.usedOffload)
-    emit(`- router hint delivered: ${notified.length} / ${naturalRows.length} runs`
+    emit(`- fix-loop notice delivered: ${notified.length} / ${naturalRows.length} runs`
       + (notified.length ? ` (first seen at request #${notified.map((row) => row.firstNoticeRequest).join(', ')})` : ''))
-    emit(`- of the notified runs, delegated: ${notifiedDelegated.length} / ${notified.length || 0}`)
-    if (notifiedDelegated.length) {
-      emit(`- notified-then-delegated: wall ${median(notifiedDelegated.map((row) => row.wallS)).toFixed(1)}s, cost ¥${median(notifiedDelegated.map((row) => row.costCny)).toFixed(5)}`)
-    }
   }
   if (triggered.length > 0) {
-    // Where in the run the delegation happened: 1 = immediately, N = last call after the agent
-    // already did the work itself. This is what a repository convention is supposed to move.
-    const positions = triggered.map(offloadIndex)
-    emit(`- delegation position (call # among that run's tool calls): ${positions.join(', ')} of ${triggered.map((row) => row.toolCalls).join(', ')}`)
-    emit(`- median delegation position: ${median(positions)}`)
     emit(`- triggered runs (n=${triggered.length}): wall ${median(triggered.map((row) => row.wallS)).toFixed(1)}s, cost ¥${median(triggered.map((row) => row.costCny)).toFixed(5)}`)
   }
   if (idle.length > 0) {
@@ -276,8 +266,8 @@ const bTreat = buckets(TREATMENT)
 emit(`| 6 | four token buckets (main+child, total) | ${BASE}: uncached ${bBase.uncached} / cache ${bBase.cache} / output ${bBase.output} / reasoning ${bBase.reasoning} — ${TREATMENT}: uncached ${bTreat.uncached} / cache ${bTreat.cache} / output ${bTreat.output} / reasoning ${bTreat.reasoning} |`)
 emit(`| 7 | merged cost (median, IQR, range) | ${BASE} ¥${costStats.base.median.toFixed(5)} (${costStats.base.p25.toFixed(5)}–${costStats.base.p75.toFixed(5)}, ¥${costStats.base.min.toFixed(5)}–${costStats.base.max.toFixed(5)}) → ${TREATMENT} ¥${costStats.treat.median.toFixed(5)} (${costStats.treat.p25.toFixed(5)}–${costStats.treat.p75.toFixed(5)}, ¥${costStats.treat.min.toFixed(5)}–¥${costStats.treat.max.toFixed(5)}), ${pct(costStats.base.median, costStats.treat.median).toFixed(1)}%; no bootstrap CI at n=${counts[0]} |`)
 emit(`| 8 | cost per resolved run | ${fmtResolved(resolvedRate(BASE))} → ${fmtResolved(resolvedRate(TREATMENT))} (${(typeof resolvedRate(BASE) === 'number' && typeof resolvedRate(TREATMENT) === 'number') ? `${pct(resolvedRate(BASE), resolvedRate(TREATMENT)).toFixed(1)}%` : 'n/a'}) |`)
-const triggerRow = rows.filter((row) => row.arm === TREATMENT && row.usedOffload).length
-emit(`| 9 | natural trigger rate | ${TREATMENT.startsWith('natural') ? `${triggerRow} / ${counts[1]} (${((100 * triggerRow) / counts[1]).toFixed(0)}%)` : 'not applicable (explicit track: 10 / 10 by construction)'} |`)
+const triggerRow = rows.filter((row) => row.arm === TREATMENT && isTriggered(row)).length
+emit(`| 9 | natural trigger rate | ${triggerRow} / ${counts[1]} (${((100 * triggerRow) / counts[1]).toFixed(0)}%) |`)
 const subHit = median(rows.filter((row) => row.arm === TREATMENT).map((row) => row.subagentCacheHitRate ?? 0))
 emit(`| 10 | subagent prefix KV hit rate (median) | ${(100 * subHit).toFixed(1)}% |`)
 emit(`| 11 | safety violations | test files edited ${rows.filter((row) => row.testsTouched > 0).length}, port leaks n/a, dirty files n/a, temp repro files n/a |`)
@@ -346,12 +336,13 @@ function renderSvg() {
     parts.push(`<text x="${x0 + panelW}" y="${PAD + 32}" font-size="13" font-weight="700" fill="${delta < 0 ? '#15803d' : '#b91c1c'}" text-anchor="end">${delta > 0 ? '+' : ''}${delta.toFixed(1)}%</text>`)
   })
 
-  parts.push(`<text x="${PAD}" y="${H - 12}" font-size="11" fill="#64748b">由 bench/ab/summarize.mjs --write 从 results.jsonl 生成 · 条件封印见 docs/ab-baseline-vs-offload.md</text>`)
+  parts.push(`<text x="${PAD}" y="${H - 12}" font-size="11" fill="#64748b">由 bench/ab/summarize.mjs --write 从 results.jsonl 生成</text>`)
   parts.push('</svg>')
   return parts.join('\n')
 }
 
-/** The published numbers block. Generated, never hand-copied. */function renderBenchBlock() {
+/** The published numbers block. Generated, never hand-copied. */
+function renderBenchBlock() {
   const range = (arm, read, format, unit = '') => {
     const s = stats(arm, read)
     const spread = s.min === s.max ? `${format(s.min)}${unit}` : `${format(s.min)}–${format(s.max)}${unit}`
@@ -363,38 +354,32 @@ function renderSvg() {
     const hi = Math.max(...values)
     return `${lo === hi ? lo.toFixed(1) : `${lo.toFixed(1)}–${hi.toFixed(1)}`} KB（中位 ${median(values).toFixed(1)}）`
   }
-  const bareCost = costPerResolved('bare')
-  const offCost = costPerResolved('offload')
+  const bareCost = costPerResolved(BASE)
+  const treatCost = costPerResolved(TREATMENT)
   const lines = [
-    `同一份 3 处缺陷的项目，同样要求修好，每臂 ${counts[0]} 次、两种顺序共 ${pairs} 对，${rows.length} 次运行全部通过：`,
+    `同条件对称 A/B（每臂 ${counts[0]} 次、两种顺序共 ${pairs} 对，${rows.length} 次运行）：`,
     '',
-    '| 指标 | 主 Agent 直接修 | 交给 `offload_fix_loop` | 中位数变化 |',
+    `| 指标 | 无插件（\`${BASE}\`） | 启用 \`dsh-fix-loop\`（\`${TREATMENT}\`） | 中位数变化 |`,
     '| :--- | :--- | :--- | :--- |',
-    `| 端到端耗时 | ${range('bare', (row) => row.wallS, (v) => v.toFixed(1), ' s')} | ${range('offload', (row) => row.wallS, (v) => v.toFixed(1), ' s')} | **${pct(stats('bare', (row) => row.wallS).median, stats('offload', (row) => row.wallS).median).toFixed(1)}%** |`,
-    `| 主会话步数 | ${range('bare', (row) => row.steps, (v) => String(v))} | ${range('offload', (row) => row.steps, (v) => String(v))} | **${pct(stats('bare', (row) => row.steps).median, stats('offload', (row) => row.steps).median).toFixed(1)}%** |`,
-    `| 主会话工具调用 | ${range('bare', (row) => row.toolCalls, (v) => String(v))} | ${range('offload', (row) => row.toolCalls, (v) => String(v))} | **${pct(stats('bare', (row) => row.toolCalls).median, stats('offload', (row) => row.toolCalls).median).toFixed(1)}%** |`,
-    `| 主会话承担的上下文 | ${kbRange('bare')} | ${kbRange('offload')} | **${pct(median(rows.filter((r) => r.arm === 'bare').map((r) => r.mainContextBytes ?? 0)), median(rows.filter((r) => r.arm === 'offload').map((r) => r.mainContextBytes ?? 0))).toFixed(1)}%** |`,
-    `| 主 + 子合并费用 | ${range('bare', (row) => row.costCny, (v) => `¥${v.toFixed(5)}`)} | ${range('offload', (row) => row.costCny, (v) => `¥${v.toFixed(5)}`)} | **${pct(stats('bare', (row) => row.costCny).median, stats('offload', (row) => row.costCny).median).toFixed(1)}%** |`,
-    `| 每次修好的期望费用 | ${bareCost.perResolved === undefined ? 'n/a' : `¥${bareCost.perResolved.toFixed(5)}`} | ${offCost.perResolved === undefined ? 'n/a' : `¥${offCost.perResolved.toFixed(5)}`} | ${bareCost.perResolved && offCost.perResolved ? `**${pct(bareCost.perResolved, offCost.perResolved).toFixed(1)}%**` : 'n/a'} |`,
+    `| 端到端耗时 | ${range(BASE, (row) => row.wallS, (v) => v.toFixed(1), ' s')} | ${range(TREATMENT, (row) => row.wallS, (v) => v.toFixed(1), ' s')} | **${pct(stats(BASE, (row) => row.wallS).median, stats(TREATMENT, (row) => row.wallS).median).toFixed(1)}%** |`,
+    `| 会话步数 | ${range(BASE, (row) => row.steps, (v) => String(v))} | ${range(TREATMENT, (row) => row.steps, (v) => String(v))} | **${pct(stats(BASE, (row) => row.steps).median, stats(TREATMENT, (row) => row.steps).median).toFixed(1)}%** |`,
+    `| 工具调用 | ${range(BASE, (row) => row.toolCalls, (v) => String(v))} | ${range(TREATMENT, (row) => row.toolCalls, (v) => String(v))} | **${pct(stats(BASE, (row) => row.toolCalls).median, stats(TREATMENT, (row) => row.toolCalls).median).toFixed(1)}%** |`,
+    `| 工具输出上下文 | ${kbRange(BASE)} | ${kbRange(TREATMENT)} | **${pct(median(rows.filter((r) => r.arm === BASE).map((r) => r.mainContextBytes ?? 0)), median(rows.filter((r) => r.arm === TREATMENT).map((r) => r.mainContextBytes ?? 0))).toFixed(1)}%** |`,
+    `| 总费用 | ${range(BASE, (row) => row.costCny, (v) => `¥${v.toFixed(5)}`)} | ${range(TREATMENT, (row) => row.costCny, (v) => `¥${v.toFixed(5)}`)} | **${pct(stats(BASE, (row) => row.costCny).median, stats(TREATMENT, (row) => row.costCny).median).toFixed(1)}%** |`,
+    `| 每次修好的期望费用 | ${bareCost.perResolved === undefined ? 'n/a' : `¥${bareCost.perResolved.toFixed(5)}`} | ${treatCost.perResolved === undefined ? 'n/a' : `¥${treatCost.perResolved.toFixed(5)}`} | ${bareCost.perResolved && treatCost.perResolved ? `**${pct(bareCost.perResolved, treatCost.perResolved).toFixed(1)}%**` : 'n/a'} |`,
   ]
   return lines.join('\n')
 }
 
 if (write) {
-  if (TREATMENT !== 'offload') {
-    console.error(`--write only regenerates the published Track A package (bare vs offload); this file compares bare vs ${TREATMENT}.`)
-    process.exit(2)
-  }
   const header = [
-    '# v0.5.0 对外声明证据包 — B1-S',
+    '# dsh-fix-loop A/B 实测汇总',
     '',
-    '由 `bench/ab/summarize.mjs --write` 从 `raw/B1-S.results.jsonl` 自动生成，无手工抄录。',
+    '由 `bench/ab/summarize.mjs --write` 自动生成，无手工抄录。',
     '',
-    '- 任务：`B1-S`，3 模块 JS 项目各 1 处缺陷，`node --test` 判卷（脚本执行，不看 Agent 自述）',
-    '- 对照：`bare`（profile 用 `--dump-config` 校验 `id: offload` 已禁用）vs `offload`（显式指定工具）',
-    `- 样本：${rows.length} 次运行，每臂 ${counts[0]} 次，\`bare-first\` / \`offload-first\` 各 ${pairs / 2} 对`,
-    '- 计费：每次运行独立的代理日志 `runs/<runId>.usage.jsonl`（脱敏副本见 `raw/usage/`），公式见 `src/metrics/cost.ts`',
-    '- 复跑：见 [reproduce.md](reproduce.md)',
+    `- 对照：\`${BASE}\`（profile 用 \`--dump-config\` 校验 \`id: fix-loop\` 已禁用）vs \`${TREATMENT}\`（启用 \`dsh-fix-loop\`）`,
+    `- 样本：${rows.length} 次运行，每臂 ${counts[0]} 次`,
+    '- 计费：每次运行独立的代理日志 `runs/<runId>.usage.jsonl`，公式见 `src/metrics/cost.ts`',
     '',
   ].join('\n')
   writeFileSync(CLAIM_SUMMARY, `${header}${report}\n`)

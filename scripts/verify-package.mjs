@@ -6,7 +6,7 @@
  * 2. The tarball contains only `lib/`, `cordis.patch.yml`, `README.md`, `package.json` — no
  *    `bench/`, no `.runtime/`, no local overlay, no stray secrets.
  * 3. `publint --strict` reports no errors or warnings.
- * 4. All three public subpaths import successfully from the packed artifact and expose exports.
+ * 4. All declared public subpaths import successfully from the packed artifact and expose exports.
  *
  *   node scripts/verify-package.mjs
  */
@@ -19,8 +19,6 @@ import { join, resolve } from 'node:path'
 const ROOT = resolve(import.meta.dirname, '..')
 const PUBLIC_SUBPATHS = [
   'dsh-fix-loop',
-  'dsh-fix-loop/engine',
-  'dsh-fix-loop/fix-loop',
 ]
 
 const problems = []
@@ -114,9 +112,9 @@ try {
   const results = JSON.parse(raw)
   const failed = results.filter((result) => !result.ok)
   check(
-    'all 3 public subpaths import',
+    'all public subpaths import',
     failed.length === 0,
-    failed.length ? failed.map((result) => `${result.subpath}: ${result.error}`).join('; ') : `${results.length} subpaths ok`,
+    failed.length ? failed.map((result) => `${result.subpath}: ${result.error}`).join('; ') : `${results.length} subpath(s) ok`,
   )
   const empty = results.filter((result) => result.ok && result.exports === 0)
   check('every subpath exposes an export', empty.length === 0, empty.map((result) => result.subpath).join(', ') || 'none')
@@ -146,4 +144,4 @@ if (problems.length > 0) {
   console.error(`\npackaging gate FAILED (${problems.length} problem(s))`)
   process.exit(1)
 }
-console.log('\npackaging gate OK — zero runtime dependencies, whitelisted tarball, 3 subpaths importable')
+console.log(`\npackaging gate OK — zero runtime dependencies, whitelisted tarball, ${PUBLIC_SUBPATHS.length} subpath(s) importable`)

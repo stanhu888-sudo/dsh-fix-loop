@@ -6,7 +6,7 @@ import { cleanBuildLog } from '../triage/cleaner.js'
 import { parseAndClusterErrors } from '../triage/parsers.js'
 import { createProjectModuleResolver, nearestWorkspaceFile, withinWorkspace } from '../typescript-project.js'
 import { parseOrderedStageFailure } from './checks.js'
-import type { CheckCommandResult, FailingAssertionItem, FocusedModuleTask, LocalizedSourceFile } from './types.js'
+import type { CheckCommandResult, FailingAssertionItem, LocalizedSourceFile } from './types.js'
 
 const TEST_FILE_RE = /(?:^|\/)(?:__tests__|tests?|spec|specs|e2e|fixtures?|mocks?)\/|[._-](?:test|spec)\.[^/]+$|(?:^|\/)test_[^/]+\.py$|(?:Tests?|IT)\.java$/i
 const SKIP_PATH_RE = /(?:^|\/)(?:node_modules|\.git|\.venv|venv|dist|build|target|\.pnpm)\//i
@@ -22,6 +22,7 @@ const C_FAMILY_RE = /\.(?:c|cc|cpp|cxx|c\+\+|h|hh|hpp|hxx|h\+\+)$/i
 const MAX_FULL_IMPL_LINES = 700
 const MAX_FULL_IMPL_CHARS = 24_000
 const MAX_IMPL_FILES = 4
+const MAX_SHARED_TEST_IMPL_FILES = 6
 const MAX_EXPLICIT_IMPL_FILES = 16
 const MAX_TOTAL_IMPL_CHARS = 28_000
 const MAX_TEST_CONTEXT_FILES = 12
@@ -400,83 +401,6 @@ export interface LocalizationResult {
   readonly implFiles: readonly LocalizedSourceFile[]
   readonly testContextFiles: readonly LocalizedSourceFile[]
   readonly referenceFiles: readonly LocalizedSourceFile[]
-  readonly focusedModules: readonly FocusedModuleTask[]
-}
-
-/**
- * Derive a narrower check for a supported runner, preserving its scope and known options.
- * Returns `undefined` when no per-file test runner command can be safely derived.
- */
-export function synthesizeFastTestCommand(commands: readonly string[], testFile: string, cwd?: string): string | undefined {
-  for (const cmd of commands) {
-    if (!cmd || /[;&|]/.test(cmd)) continue
-    const tokens: string[] = cmd.trim().match(/(?:"[^"]*"|'[^']*'|[^\s'"])+/g) ?? []
-    // Copy only common, well-understood flags. Otherwise use the original check suite.
-    const file = normSlash(testFile)
-    const base = cwd && commandDirectory(cwd, cmd)
-    const scopedFile = normSlash(base ? relative(base, resolve(cwd!, file)) : file)
-    if (!/^[\w@./ -]+$/.test(scopedFile) || scopedFile.startsWith('../') || isAbsolute(scopedFile)) continue
-    const quote = (value: string) => value.includes(' ') ? JSON.stringify(value) : value
-    const go = /^(go(?:\s+-C\s+(?:"[^"]+"|'[^']+'|[\w./-]+))?)\s+test((?:\s+(?:-(?:race|v|short|cover)|-(?:count|timeout|tags|shuffle)=[\w.,+-]+))*)(?:\s+([./\w-]+))?$/.exec(cmd.trim())
-    if (go && /_test\.go$/.test(file)) {
-      if (!base && go[1] !== 'go') continue
-      const pkg = normSlash(dirname(scopedFile))
-      const originalScope = (go[3] ?? '.').replace(/^\.\//, '').replace(/\/$/, '')
-      if (originalScope === '...' || originalScope === pkg || (originalScope.endsWith('/...')
-        && (pkg === originalScope.slice(0, -4) || pkg.startsWith(originalScope.slice(0, -3))))) {
-        return `${go[1]} test${go[2]} ${pkg === '.' || !pkg ? '.' : quote(`./${pkg}`)}`
-      }
-    }
-    const rust = /(?:^|\/)tests\/([\w-]+)\.rs$/.exec(file)
-    if (rust && /^cargo\s+test(?:\s+--(?:workspace|all-features|no-default-features|locked|offline|release))*$/.test(cmd.trim())) {
-      const flags = tokens.slice(2).filter((flag) => flag !== '--workspace')
-      const manifest = cwd && nearestWorkspaceFile(cwd, resolve(cwd, file), 'Cargo.toml')
-      if (tokens.includes('--workspace') && !manifest) continue
-      const path = manifest ? normSlash(relative(cwd!, manifest)) : undefined
-      if (path && !/^[\w@./ -]+$/.test(path)) continue
-      return ['cargo test', ...flags, ...(path ? ['--manifest-path', quote(path)] : []), '--test', rust[1]].join(' ')
-    }
-    const java = /(?:^|\/)src\/test\/java\/(.+)\.java$/.exec(file)
-    if (java && /^[\w/]+$/.test(java[1]!) && /^(?:\.\.?[/\\])?mvn(?:w(?:\.cmd)?)?(?:\s+-(?:q|B|o))*\s+test$/.test(cmd.trim())) {
-      const pom = cwd && nearestWorkspaceFile(cwd, resolve(cwd, file), 'pom.xml')
-      const path = pom ? normSlash(relative(cwd!, pom)) : undefined
-      if (path && !/^[\w@./ -]+$/.test(path)) continue
-      return [...tokens, ...(path ? ['-f', quote(path)] : []), `-Dtest=${java[1]!.replaceAll('/', '.')}`].join(' ')
-    }
-    let runner: string | undefined
-    const runnerIdx = tokens.findIndex((t) => {
-      const base = t.replace(/^.*[\\/]/, '').replace(/\.(?:mjs|cjs|js|cmd|exe)$/i, '').toLowerCase()
-      if (base === 'vitest' || base === 'jest' || base === 'pytest') {
-        runner = base
-        return true
-      }
-      return false
-    })
-    if (runnerIdx === -1 || !runner) continue
-
-    let prefixEnd = runnerIdx + 1
-    if (runner === 'vitest' && tokens[prefixEnd]?.toLowerCase() === 'run') {
-      prefixEnd += 1
-    }
-
-    const head = tokens.slice(0, prefixEnd)
-    const keptFlags: string[] = []
-    for (let i = prefixEnd; i < tokens.length; i++) {
-      const tok = tokens[i]!
-      if (!tok.startsWith('-')) continue
-      keptFlags.push(tok)
-      if (!tok.includes('=') && i + 1 < tokens.length) {
-        const next = tokens[i + 1]!
-        if (!next.startsWith('-') && !isTestFilePath(next) && !/\btests?\b|[._-](?:test|spec)\./i.test(next)) {
-          keptFlags.push(next)
-          i += 1
-        }
-      }
-    }
-
-    return [...head, ...keptFlags, quote(scopedFile)].join(' ')
-  }
-  return undefined
 }
 
 /**
@@ -495,7 +419,6 @@ export async function localizeFailures(options: {
   readonly expandedContextFiles?: readonly string[]
   readonly expandFiles?: readonly string[]
   readonly allowEditTests?: boolean
-  readonly focusedCommands?: Readonly<Record<string, string>>
   readonly resolveAllowedFile?: (path: string) => Promise<string | undefined>
   readonly signal?: AbortSignal
 }): Promise<LocalizationResult> {
@@ -738,11 +661,18 @@ export async function localizeFailures(options: {
   }
 
   // Step 3: Read failing test files -> extract focused assertion windows + trace sibling & relative imports!
+  const requestedRefKeys = new Set(
+    (options.referenceFiles ?? [])
+      .map((rf) => resolveInsideCwd(rf, cwd))
+      .filter((abs): abs is string => abs !== undefined)
+      .map((abs) => pathKey(abs)),
+  )
   const testContextFiles: LocalizedSourceFile[] = []
   const tier1ImplPaths: string[] = [
     ...(callerTier1Abs.length <= 6 ? callerTier1Abs : []),
     ...(discoveredTier1Abs.length <= 6 ? discoveredTier1Abs : []),
   ]
+  const sharedTestImports = new Set<string>()
 
   for (const [testAbs, lines] of testFileLines) {
     if (signal?.aborted) break
@@ -758,21 +688,31 @@ export async function localizeFailures(options: {
     let testContext: LocalizedSourceFile | undefined
     if (testContextFiles.length < MAX_TEST_CONTEXT_FILES) {
       // Number every read-only test line with exact `> lineNo |` error markers so the model NEVER
-      // miscounts lines! Include compact top setup only when the test defines HTTP/app routes outside the error window.
+      // miscounts lines! Keep short test files verbatim (`isComplete: true`) so later assertions
+      // in the same file are never silently dropped.
+      const expandedTest = requestedRefKeys.has(pathKey(testAbs))
+      const testBudget = expandedTest ? MAX_REFERENCE_FILE_CHARS : MAX_TEST_EXCERPT_CHARS
+      const targetSet = new Set(lines.map((l) => Math.max(1, Math.min(splitLines.length, l))))
+      const numberedFull = splitLines
+        .map((lineText, idx) => `${targetSet.has(idx + 1) ? '>' : ' '} ${String(idx + 1).padStart(4)} | ${lineText}`)
+        .join('\n')
+      const isComplete = numberedFull.length <= testBudget
       const firstLine = Math.min(...(lines.length > 0 ? lines : [1]))
       const hasTopRoutes = /(?:app\.(?:get|post|use|all)\(|createServer)/i.test(
         splitLines.slice(0, 85).join('\n'),
       )
-      const content = fitWindowedExcerpt(splitLines, lines, TEST_SNIPPET_RADIUS, 2, MAX_TEST_EXCERPT_CHARS, {
-        numberLines: true,
-        includeHeaderLines: hasTopRoutes && firstLine > 60 ? 75 : 0,
-      })
+      const content = isComplete
+        ? numberedFull
+        : fitWindowedExcerpt(splitLines, lines, TEST_SNIPPET_RADIUS, expandedTest ? 4 : 2, testBudget, {
+            numberLines: true,
+            includeHeaderLines: hasTopRoutes && firstLine > 60 ? 75 : 0,
+          })
       testContext = {
         file: rel,
         resolvedPath: testAbs,
         isTestFile: true,
         totalLines: splitLines.length,
-        isComplete: false,
+        isComplete,
         content,
         reason: `failing test assertions (${lines.length > 0 ? `L${[...new Set(lines)].slice(0, 4).join(',L')}` : 'suite failure'})`,
       }
@@ -816,6 +756,7 @@ export async function localizeFailures(options: {
         promotedSameDir = true
       } else if (testFileLines.size === 1 && !isGenericFramework) {
         addImpl(resolved, 2, 90, `directly imported by failing test ${rel}`, [], testAbs)
+        sharedTestImports.add(resolved)
       } else {
         const weight = isSameDir ? 45 : isGenericFramework ? 10 : 30
         addImpl(resolved, 3, weight, `imported by failing test ${rel}`, [], testAbs)
@@ -835,10 +776,12 @@ export async function localizeFailures(options: {
     }
   }
 
-  // Step 4: Follow 1-hop local imports from Tier-1 impl files (e.g. `src/helper/cookie/index.ts` -> `src/utils/cookie.ts`)
-  // Thin barrel files (e.g. `src/middleware/jwk/index.ts` -> `./jwk.ts`) promote their re-exported target to Tier 1!
-  const uniqueTier1 = [...new Set(tier1ImplPaths)].slice(0, 12)
-  for (const implAbs of uniqueTier1) {
+  // A shared test suite can exercise several entry points without naming their internal helpers in the stack.
+  // Follow one extra import hop for those entry points and reserve more slots under the same character cap.
+  const sharedSuite = sharedTestImports.size > 1
+  const primaryImportRoots = new Set(tier1ImplPaths)
+  const importRoots = [...new Set([...primaryImportRoots, ...(sharedSuite ? sharedTestImports : [])])].slice(0, 12)
+  for (const implAbs of importRoots) {
     if (signal?.aborted) break
     let text: string
     try {
@@ -862,8 +805,10 @@ export async function localizeFailures(options: {
         if (targetMeta && barrelMeta) {
           for (const st of barrelMeta.sourceTests) targetMeta.sourceTests.add(st)
         }
-      } else {
+      } else if (primaryImportRoots.has(implAbs)) {
         addImpl(resolved, 2, 60, `imported by ${implRel}`)
+      } else {
+        addImpl(resolved, 3, 30, `imported by ${implRel}`)
       }
     }
     // Demote thin barrel re-export files once their real implementation target is promoted to Tier 1,
@@ -925,6 +870,45 @@ export async function localizeFailures(options: {
   )
   const tier1Count = rankedImpls.filter(([, m]) => m.tier === 1).length
   const loadedImplCache = new Map<string, LocalizedSourceFile | null>()
+  const rawImplTextCache = new Map<string, string | null>()
+
+  const readNormalizedImplText = async (absPath: string): Promise<string | undefined> => {
+    if (rawImplTextCache.has(absPath)) return rawImplTextCache.get(absPath) ?? undefined
+    try {
+      const text = (await readFile(absPath, { encoding: 'utf8', signal })).replace(/\r\n/g, '\n')
+      if (text.includes('\u0000')) {
+        rawImplTextCache.set(absPath, null)
+        return undefined
+      }
+      rawImplTextCache.set(absPath, text)
+      return text
+    } catch {
+      rawImplTextCache.set(absPath, null)
+      return undefined
+    }
+  }
+
+  /**
+   * Fair water-filling budget allocator: small files take only what they need so surplus budget
+   * flows to larger peers in the same tier instead of truncating files that fit together.
+   */
+  const allocateCharBudgets = (demands: readonly number[], totalBudget: number): number[] => {
+    const result = new Array<number>(demands.length).fill(0)
+    let remaining = Math.max(0, totalBudget)
+    const pending = demands
+      .map((demand, index) => ({ index, demand: Math.max(0, demand) }))
+      .sort((a, b) => a.demand - b.demand || a.index - b.index)
+
+    for (let i = 0; i < pending.length; i++) {
+      const slots = pending.length - i
+      const fairShare = Math.floor(remaining / slots)
+      const entry = pending[i]!
+      const grant = Math.min(entry.demand, fairShare)
+      result[entry.index] = grant
+      remaining -= grant
+    }
+    return result
+  }
 
   const loadImplFile = async (
     absPath: string,
@@ -937,149 +921,94 @@ export async function localizeFailures(options: {
       return loadedImplCache.get(cacheKey) ?? undefined
     }
     const rel = normSlash(relative(cwd, absPath))
-    try {
-      const text = (await readFile(absPath, { encoding: 'utf8', signal })).replace(/\r\n/g, '\n')
-      if (text.includes('\u0000')) {
-        loadedImplCache.set(cacheKey, null)
-        return undefined
-      }
-      const lines = text.split('\n')
-
-      // Tier 1: full verbatim when reasonably sized; Tier 2 stack-frame-only large helpers: tight window around frame.
-      // For large (>450 line / >18KB) files without explicit stack line numbers, anchor deterministically using
-      // symbols from THAT file's own failing test(s) first (preventing noisy unrelated test suites from crowding it out!).
-      const preferWindowedStack = meta.tier >= 2 && meta.lines.length > 0 && lines.length > 100
-      const isComplete = !preferWindowedStack && lines.length <= MAX_FULL_IMPL_LINES
-        && text.length <= Math.min(budget, MAX_FULL_IMPL_CHARS)
-      let windowSeeds: number[] = []
-      if (!isComplete) {
-        if (meta.lines.length > 0) {
-          windowSeeds = meta.lines
-        } else {
-          const ownTests = overrideTests
-            ? [...overrideTests]
-            : [...meta.sourceTests]
-                .map((tAbs) => testFileByAbs.get(tAbs))
-                .filter((tf): tf is LocalizedSourceFile => tf !== undefined)
-          const ownTestRelSet = new Set(ownTests.map((tf) => tf.file))
-          const ownAssertions = allAssertions.filter((a) => a.file && ownTestRelSet.has(a.file))
-          const perFileSymbols = ownTests.length > 0
-            ? extractFailureAnchorSymbols(ownAssertions, ownTests)
-            : globalAnchorSymbols
-          windowSeeds = findSymbolAnchorLines(lines, perFileSymbols.length > 0 ? perFileSymbols : globalAnchorSymbols)
-        }
-      }
-      const retry = expanded.has(absPath)
-      const content = isComplete
-        ? text
-        : fitWindowedExcerpt(lines, windowSeeds, retry ? 34 : IMPL_SNIPPET_RADIUS, retry ? 5 : 4, budget)
-      if (content.length === 0) return undefined
-
-      const loaded: LocalizedSourceFile = {
-        file: rel,
-        resolvedPath: absPath,
-        isTestFile: isTestFilePath(rel),
-        totalLines: lines.length,
-        isComplete,
-        content,
-        reason: meta.reason,
-      }
-      loadedImplCache.set(cacheKey, loaded)
-      return loaded
-    } catch {
+    const text = await readNormalizedImplText(absPath)
+    if (text === undefined) {
       loadedImplCache.set(cacheKey, null)
       return undefined
     }
+    const lines = text.split('\n')
+
+    // Tier 1: full verbatim when reasonably sized; Tier 2 stack-frame-only large helpers: tight window around frame.
+    // For large (>700 line / >24KB) files without explicit stack line numbers, anchor deterministically using
+    // symbols from THAT file's own failing test(s) first (preventing noisy unrelated test suites from crowding it out!).
+    const preferWindowedStack = meta.tier >= 2 && meta.lines.length > 0 && lines.length > 100
+    const isComplete = !preferWindowedStack && lines.length <= MAX_FULL_IMPL_LINES
+      && text.length <= Math.min(budget, MAX_FULL_IMPL_CHARS)
+    let windowSeeds: number[] = []
+    if (!isComplete) {
+      if (meta.lines.length > 0) {
+        windowSeeds = meta.lines
+      } else {
+        const ownTests = overrideTests
+          ? [...overrideTests]
+          : [...meta.sourceTests]
+              .map((tAbs) => testFileByAbs.get(tAbs))
+              .filter((tf): tf is LocalizedSourceFile => tf !== undefined)
+        const ownTestRelSet = new Set(ownTests.map((tf) => tf.file))
+        const ownAssertions = allAssertions.filter((a) => a.file && ownTestRelSet.has(a.file))
+        const perFileSymbols = ownTests.length > 0
+          ? extractFailureAnchorSymbols(ownAssertions, ownTests)
+          : globalAnchorSymbols
+        windowSeeds = findSymbolAnchorLines(lines, perFileSymbols.length > 0 ? perFileSymbols : globalAnchorSymbols)
+      }
+    }
+    const retry = expanded.has(absPath)
+    const content = isComplete
+      ? text
+      : fitWindowedExcerpt(lines, windowSeeds, retry ? 34 : IMPL_SNIPPET_RADIUS, retry ? 5 : 4, budget)
+    if (content.length === 0) return undefined
+
+    const loaded: LocalizedSourceFile = {
+      file: rel,
+      resolvedPath: absPath,
+      isTestFile: isTestFilePath(rel),
+      totalLines: lines.length,
+      isComplete,
+      content,
+      reason: meta.reason,
+    }
+    loadedImplCache.set(cacheKey, loaded)
+    return loaded
   }
 
   const implFiles: LocalizedSourceFile[] = []
   const explicitCount = rankedImpls.filter(([file]) => explicitTargets.has(file)).length
   const expandedCount = rankedImpls.filter(([file]) => expandedTargets.has(file) && !explicitTargets.has(file)).length
+  const inferredLimit = sharedSuite ? MAX_SHARED_TEST_IMPL_FILES : MAX_IMPL_FILES
   const fileLimit = Math.min(
     MAX_EXPLICIT_IMPL_FILES,
-    Math.max(MAX_IMPL_FILES, explicitCount) + Math.min(expandedCount, 4),
+    Math.max(inferredLimit, explicitCount) + Math.min(expandedCount, 4),
   )
-  let totalImplChars = 0
-
-  for (const [index, [absPath, meta]] of rankedImpls.entries()) {
+  const selectedCandidates: Array<{
+    readonly absPath: string
+    readonly meta: { tier: 1 | 2 | 3; reason: string; lines: number[]; sourceTests: Set<string> }
+    readonly demand: number
+  }> = []
+  for (const [absPath, meta] of rankedImpls) {
     if (signal?.aborted) break
-    if (implFiles.length >= fileLimit) break
+    if (selectedCandidates.length >= fileLimit) break
     // Skip low-signal Tier-3 helper/type imports whenever multiple failing test suites already compete for slots
     if (meta.tier === 3 && tier1Count >= 2 && testFileLines.size >= 2) continue
-
-    const remaining = MAX_TOTAL_IMPL_CHARS - totalImplChars
-    if (remaining <= 0) break
-    const remainingSlots = fileLimit - implFiles.length
-    const slots = meta.tier === 1
-      ? Math.max(1, Math.min(remainingSlots, tier1Count - index))
-      : meta.tier === 2
-        ? Math.max(1, Math.min(remainingSlots, rankedImpls.slice(index).filter(([, m]) => m.tier === 2).length))
-        : 1
-    const loaded = await loadImplFile(absPath, meta, Math.floor(remaining / slots))
-    if (!loaded) continue
-    totalImplChars += loaded.content.length
-    implFiles.push(loaded)
+    const text = await readNormalizedImplText(absPath)
+    if (text === undefined || text.length === 0) continue
+    selectedCandidates.push({ absPath, meta, demand: Math.min(text.length, MAX_FULL_IMPL_CHARS) })
   }
 
-  // Step 6: Build per-module FocusedModuleTask buckets ONLY when 2..3 failing test files exist
-  // AND fast single-file test commands can be safely synthesized.
-  // For >=4 modules, bounded mini-batches (MAX_IMPL_FILES=4) avoid the 6-10 serial RTT latency floor.
-  const focusedModules: FocusedModuleTask[] = []
-  const explicitCommands = new Map(Object.entries(options.focusedCommands ?? {})
-    .map(([file, command]) => [pathKey(normSlash(file)), command.trim()]))
-  if ((testContextFiles.length >= 2 && testContextFiles.length <= 3) || options.focusedCommands) {
-    const failingCommands = failingChecks.map((c) => c.command)
-    const sortedTests = [...testContextFiles].sort((a, b) => a.file.localeCompare(b.file))
-
-    for (const tf of sortedTests) {
+  let totalImplChars = 0
+  for (const tier of [1, 2, 3] as const) {
+    const tierItems = selectedCandidates.filter((item) => item.meta.tier === tier)
+    for (let i = 0; i < tierItems.length; i++) {
       if (signal?.aborted) break
-      const fastCheckCommand = explicitCommands.get(pathKey(tf.file))
-        || (testContextFiles.length >= 2 && testContextFiles.length <= 3 ? synthesizeFastTestCommand(failingCommands, tf.file, cwd) : undefined)
-      if (!fastCheckCommand) continue
-
-      const modImpls: LocalizedSourceFile[] = []
-      const hasModTier1 = rankedImpls.some(([, m]) => m.tier === 1 && m.sourceTests.has(tf.resolvedPath))
-      const candidates = rankedImpls.filter(([, meta]) =>
-        meta.sourceTests.has(tf.resolvedPath) && (!hasModTier1 || meta.tier < 3),
-      )
-      let remaining = MAX_TOTAL_IMPL_CHARS
-      for (const [index, [absPath, meta]] of candidates.entries()) {
-        const slots = Math.min(2 - modImpls.length, candidates.length - index)
-        const loaded = await loadImplFile(absPath, meta, Math.floor(remaining / slots), [tf])
-        if (loaded) {
-          modImpls.push(loaded)
-          remaining -= loaded.content.length
-          if (modImpls.length === 2) break
-        }
-      }
-      if (modImpls.length === 0) continue
-
-      const implPathSet = new Set(modImpls.map((f) => f.file))
-      const matchedAssertions = allAssertions.filter(
-        (a) => a.file === tf.file || (a.file !== undefined && implPathSet.has(a.file)),
-      )
-      const modAssertions: FailingAssertionItem[] = matchedAssertions.length > 0
-        ? matchedAssertions
-        : [
-            {
-              toolchain: 'generic',
-              category: 'assertion',
-              file: tf.file,
-              message: `Failing test module ${tf.file} (${tf.reason})`,
-              excerpt: '',
-            },
-          ]
-
-      focusedModules.push({
-        id: tf.file,
-        testFile: tf.file,
-        fastCheckCommand,
-        failingAssertions: modAssertions,
-        implFiles: modImpls,
-        testContextFiles: [tf],
-        failureScore: Math.max(1, modAssertions.length),
-        attempts: 0,
-      })
+      const remaining = MAX_TOTAL_IMPL_CHARS - totalImplChars
+      if (remaining <= 0) break
+      const budgets = allocateCharBudgets(tierItems.slice(i).map((item) => item.demand), remaining)
+      const budget = budgets[0] ?? 0
+      if (budget <= 0) continue
+      const item = tierItems[i]!
+      const loaded = await loadImplFile(item.absPath, item.meta, budget)
+      if (!loaded) continue
+      totalImplChars += loaded.content.length
+      implFiles.push(loaded)
     }
   }
 
@@ -1106,7 +1035,5 @@ export async function localizeFailures(options: {
       Number(relatedTests.has(b.resolvedPath)) - Number(relatedTests.has(a.resolvedPath)),
     ),
     referenceFiles,
-    focusedModules: (explicitCommands.size > 0 || (focusedModules.length >= 2 && focusedModules.length <= 3))
-      && new Set(focusedModules.map((module) => module.fastCheckCommand)).size === focusedModules.length ? focusedModules : [],
   }
 }

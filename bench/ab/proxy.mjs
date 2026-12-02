@@ -116,8 +116,9 @@ const server = createServer((req, res) => {
            * Did this request's context already contain the router's delegation hint? That separates
            * "the router never noticed the failure" from "the model saw the hint and kept working".
            */
-          const noticeSeen = JSON.stringify(requestBody?.messages ?? [])
-            .includes('Failing verification check detected')
+          const serializedMsgs = JSON.stringify(requestBody?.messages ?? [])
+          const noticeSeen = serializedMsgs.includes('Failing verification check detected')
+            || serializedMsgs.includes('[dsh-fix-loop]')
           appendFileSync(join(LOG_DIR, `${runId}.usage.jsonl`), JSON.stringify({
             ts: startedAt,
             ms: Date.now() - startedAt,

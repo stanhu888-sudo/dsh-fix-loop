@@ -1,6 +1,5 @@
 import { readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
-import type { LlmTokenUsage, OffloadLlmClient } from '../../llm/client.js'
 import { isPhysicalPath, pathKey } from '../scoped-files.js'
 import { cleanBuildLog } from '../triage/cleaner.js'
 import { createProjectModuleResolver, withinWorkspace } from '../typescript-project.js'
@@ -17,11 +16,7 @@ import type { CheckCommandResult, FailingAssertionItem, LocalizedSourceFile } fr
 const MAX_DISCOVERED_TARGETS = 16
 const MAX_REFERENCE_FILES = 4
 const MAX_EXPANDED_CONTEXT_FILES = 4
-const MAX_REQUESTED_FILES = 4
-const MAX_SCRIPT_CHARS = 16_000
-const MAX_REFERENCE_EXCERPT_CHARS = 3_000
 const MAX_WORKSPACE_SCAN_FILES = 300
-const MAX_PROMPT_WORKSPACE_FILES = 120
 const MAX_SCAN_DEPTH = 8
 const MAX_SYMBOL_SCAN_FILES = 120
 const MAX_SYMBOL_SCAN_BYTES = 512_000
@@ -59,26 +54,6 @@ const PERMISSION_OR_DISK_RE =
   /\b(?:EACCES:\s*permission denied|EPERM:\s*operation not permitted|ENOSPC:\s*no space left on device|EROFS:\s*read-only file system)\b/i
 const EXTERNAL_SERVICE_RE =
   /(?:\bECONNREFUSED\b[^\r\n]{0,80}:(?:5432|3306|6379|27017|5672|9092|9200)\b|\bMongoServerSelectionError\b|\bPostgresError\b|could not connect to server:|OperationalError:[^\r\n]*connection to server|Redis connection to [^\r\n]+ failed)/i
-
-const DISCOVER_SYSTEM_PROMPT = `You are a fast file-scope selector inside an automated code-fixing state graph.
-A verification command failed, and static localization could not determine the complete set of editable implementation files.
-
-Given the failing command(s), failure output, optional goal, read-only check script(s), any referenced read-only data/spec file(s), already localized files, and editable workspace file list:
-Return ONLY ONE raw JSON object:
-{
-  "canFixInLoop": true,
-  "targetFiles": ["relative/path/to/file.js"],
-  "referenceFiles": ["relative/path/to/spec-or-fixture.json"],
-  "reason": "1 concise sentence explaining the discovered scope or why this cannot be fixed in the loop"
-}
-
-RULES:
-- Keep reasoning ultra-brief (at most 2-3 short thoughts). Your ONLY job is selecting file paths; NEVER diagnose code bugs, compute expected values, or plan edits here — a separate repair stage will inspect the files and fix them.
-- Include ALL editable implementation files needed to resolve the failure in a single pass (up to 16 files), using exact relative paths from the provided workspace file list.
-- Optionally list up to 4 read-only spec, manifest, config, or fixture files in "referenceFiles" if the repair engineer needs them to understand exact test inputs or contracts.
-- NEVER include read-only check/gate scripts or test files in "targetFiles" unless explicitly present in the editable workspace file list.
-- Set "canFixInLoop": false ONLY when the failure clearly cannot be solved by editing <=16 workspace source files (for example: missing installed dependency, external service not running, environment/permission failure, or a massive refactor across 20+ files).
-- Return ONLY raw JSON with no markdown fences and no prose outside the JSON.`
 
 function isSafeReferencePath(rel: string): boolean {
   const normalized = normSlash(rel)
@@ -299,9 +274,6 @@ async function extractScriptReferenceFiles(
 interface StaticScriptDiscovery {
   readonly targets: readonly string[]
   readonly referenceFiles: readonly string[]
-  readonly scriptExcerpts: readonly { readonly file: string; readonly content: string }[]
-  readonly referenceExcerpts: readonly { readonly file: string; readonly content: string }[]
-  readonly hasUnresolvedDynamicLoad: boolean
 }
 
 async function discoverFromCheckScripts(options: {
@@ -320,9 +292,6 @@ async function discoverFromCheckScripts(options: {
   const editableKeys = new Set(editableFiles.map(pathKey))
   const found = new Set<string>()
   const referenceSet = new Set<string>()
-  const scriptExcerpts: Array<{ file: string; content: string }> = []
-  const referenceExcerpts: Array<{ file: string; content: string }> = []
-  let hasUnresolvedDynamicLoad = false
 
   const acceptPath = async (absPath: string | undefined): Promise<void> => {
     if (!absPath || !resolveInsideCwd(absPath, cwd) || !await workspaceFile(absPath)) return
@@ -343,7 +312,6 @@ async function discoverFromCheckScripts(options: {
       continue
     }
     if (raw.includes('\u0000')) continue
-    scriptExcerpts.push({ file: scriptRel, content: raw.slice(0, MAX_SCRIPT_CHARS) })
     if (isSafeReferencePath(scriptRel)) referenceSet.add(normSlash(scriptRel))
 
     // 0. Local read-only data/spec/fixture files referenced by the verification script (e.g. checks.json)
@@ -351,13 +319,6 @@ async function discoverFromCheckScripts(options: {
     for (const refRel of dataRefs) {
       if (referenceSet.size >= MAX_REFERENCE_FILES) break
       referenceSet.add(refRel)
-      if (referenceExcerpts.length < 2) {
-        const refAbs = resolve(cwd, refRel)
-        const refText = await readFile(refAbs, { encoding: 'utf8', signal }).catch(() => '')
-        if (refText && !refText.includes('\u0000')) {
-          referenceExcerpts.push({ file: refRel, content: refText.replace(/\r\n/g, '\n').slice(0, MAX_REFERENCE_EXCERPT_CHARS) })
-        }
-      }
     }
 
     // 1. Static imports / requires from the check script
@@ -366,8 +327,7 @@ async function discoverFromCheckScripts(options: {
       await acceptPath(resolved)
     }
 
-    // 2. Dynamic module loads: resolve bounded template paths (`import(`./dir/prefix_${id}.js`)`),
-    //    and flag any unresolved dynamic `import(...)` / `require(...)` for Layer 2 LLM discovery.
+    // 2. Bounded dynamic module loads (e.g. `import(`./gates/gate_${id}.js`)`)
     const dynamicImportRe = /(?:^|[^\w$.])(?:import|require)\(\s*([^)\r\n]+?)\s*\)/g
     for (const line of raw.split('\n')) {
       const trimmed = line.trim()
@@ -384,17 +344,11 @@ async function discoverFromCheckScripts(options: {
         }
         const templateArg = /^`([^`\r\n]*\$\{[^}\r\n]+\}[^`\r\n]*)`$/.exec(arg)
         if (templateArg?.[1]) {
-          const { matches, tooBroad } = matchDynamicTemplateFiles(templateArg[1], scriptAbs, cwd, editableFiles)
-          if (matches.length > 0) {
-            for (const rel of matches) {
-              if (editableKeys.has(pathKey(rel))) found.add(rel)
-            }
-          } else if (tooBroad || matches.length === 0) {
-            hasUnresolvedDynamicLoad = true
+          const { matches } = matchDynamicTemplateFiles(templateArg[1], scriptAbs, cwd, editableFiles)
+          for (const rel of matches) {
+            if (editableKeys.has(pathKey(rel))) found.add(rel)
           }
-          continue
         }
-        hasUnresolvedDynamicLoad = true
       }
     }
   }
@@ -402,81 +356,34 @@ async function discoverFromCheckScripts(options: {
   return {
     targets: [...found].sort((a, b) => a.localeCompare(b)).slice(0, MAX_DISCOVERED_TARGETS),
     referenceFiles: [...referenceSet].slice(0, MAX_REFERENCE_FILES),
-    scriptExcerpts,
-    referenceExcerpts,
-    hasUnresolvedDynamicLoad,
   }
 }
-
-function parseDiscoverJson(rawText: string): {
-  readonly canFixInLoop: boolean
-  readonly targetFiles: readonly string[]
-  readonly referenceFiles: readonly string[]
-  readonly reason: string
-} {
-  const cleaned = rawText
-    .trim()
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/, '')
-    .trim()
-  const start = cleaned.indexOf('{')
-  const end = cleaned.lastIndexOf('}')
-  if (start === -1 || end <= start) {
-    throw new Error('no JSON object found in discover_targets LLM response')
-  }
-  const parsed = JSON.parse(cleaned.slice(start, end + 1)) as Record<string, unknown>
-  const canFixInLoop = parsed['canFixInLoop'] !== false
-  const rawTargets = Array.isArray(parsed['targetFiles']) ? parsed['targetFiles'] : []
-  const targetFiles = rawTargets
-    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-    .map((item) => normSlash(item.trim()))
-  const rawRefs = Array.isArray(parsed['referenceFiles']) ? parsed['referenceFiles'] : []
-  const referenceFiles = rawRefs
-    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-    .map((item) => normSlash(item.trim()))
-  const reason = typeof parsed['reason'] === 'string' && parsed['reason'].trim().length > 0
-    ? parsed['reason'].trim()
-    : canFixInLoop ? 'Selected implementation targets from workspace inspection.' : 'Task requires investigation outside the bounded fix loop.'
-  return { canFixInLoop, targetFiles, referenceFiles, reason }
-}
-
-export type TargetDiscoveryTrigger = 'no-editable-source' | 'check-script' | 'fail-fast-cascade'
 
 export interface TargetDiscoveryOutcome {
   readonly targets: readonly string[]
   readonly newTargets: readonly string[]
   readonly referenceFiles: readonly string[]
-  readonly canFixInLoop: boolean
-  readonly reason?: string
-  readonly source: 'static' | 'llm' | 'none'
-  readonly usedLlm: boolean
-  readonly usage?: LlmTokenUsage
+  readonly source: 'static' | 'none'
 }
 
 /**
- * Precondition Collector Node #1 (`discover_targets`):
- * Fills missing target-file scope using 0-LLM script/workspace analysis first,
- * falling back to at most 1 bounded standalone JSON LLM call only when unresolved.
+ * 0-LLM deterministic target-scope discovery: inspects local verification/gate scripts
+ * for static & bounded dynamic module imports plus read-only data/spec manifests.
  */
 export async function discoverTargetScope(options: {
   readonly cwd: string
-  readonly commands: readonly string[]
-  readonly checkResults: readonly CheckCommandResult[]
   readonly checkScripts: readonly string[]
   readonly currentImplFiles: readonly LocalizedSourceFile[]
   readonly existingTargets: readonly string[]
-  readonly goal?: string
-  readonly trigger: TargetDiscoveryTrigger
   readonly allowEditTests: boolean
   readonly resolveAllowedFile?: (path: string) => Promise<string | undefined>
-  readonly llmClient?: OffloadLlmClient | (() => Promise<OffloadLlmClient>)
-  readonly timeoutMs: number
   readonly signal?: AbortSignal
 }): Promise<TargetDiscoveryOutcome> {
   const { cwd, checkScripts, currentImplFiles, allowEditTests, resolveAllowedFile, signal } = options
+  if (checkScripts.length === 0) {
+    return { targets: [], newTargets: [], referenceFiles: [], source: 'none' }
+  }
   const physicalCwd = await realpath(cwd)
-  const workspaceFile = async (file: string) =>
-    await isPhysicalPath(cwd, physicalCwd, file).catch(() => false) && await isRegularFile(file)
   const existingKeys = new Set([
     ...currentImplFiles.map((f) => pathKey(f.file)),
     ...options.existingTargets.map((f) => pathKey(normSlash(f))),
@@ -486,203 +393,19 @@ export async function discoverTargetScope(options: {
     cwd, physicalCwd, allowEditTests, resolveAllowedFile, signal,
   })
   if (editableFiles.length === 0) {
-    return { targets: [], newTargets: [], referenceFiles: [], canFixInLoop: true, source: 'none', usedLlm: false }
+    return { targets: [], newTargets: [], referenceFiles: [], source: 'none' }
   }
 
-  // Layer 1 (0-LLM): inspect local check scripts for static & bounded dynamic module imports + read-only data/spec refs
-  const staticDiscovery = checkScripts.length > 0
-    ? await discoverFromCheckScripts({
-        cwd, physicalCwd, checkScripts, editableFiles, allowEditTests, resolveAllowedFile, signal,
-      })
-    : { targets: [], referenceFiles: [], scriptExcerpts: [], referenceExcerpts: [], hasUnresolvedDynamicLoad: false }
-
+  const staticDiscovery = await discoverFromCheckScripts({
+    cwd, physicalCwd, checkScripts, editableFiles, allowEditTests, resolveAllowedFile, signal,
+  })
   const staticNew = staticDiscovery.targets.filter((file) => !existingKeys.has(pathKey(file)))
-  const shouldUseLlm = Boolean(options.llmClient) && options.timeoutMs > 1_000 && !signal?.aborted && (
-    (currentImplFiles.length === 0 && staticDiscovery.targets.length === 0)
-    || (staticDiscovery.hasUnresolvedDynamicLoad && staticNew.length === 0)
-    || (options.trigger === 'fail-fast-cascade' && staticNew.length === 0)
-  )
-
-  if (!shouldUseLlm) {
-    return {
-      targets: staticDiscovery.targets,
-      newTargets: staticNew,
-      referenceFiles: staticDiscovery.referenceFiles,
-      canFixInLoop: true,
-      source: staticDiscovery.targets.length > 0 ? 'static' : 'none',
-      usedLlm: false,
-    }
+  return {
+    targets: staticDiscovery.targets,
+    newTargets: staticNew,
+    referenceFiles: staticDiscovery.referenceFiles,
+    source: staticDiscovery.targets.length > 0 ? 'static' : 'none',
   }
-
-  // Layer 2 (<= 1 bounded standalone JSON LLM call)
-  const controller = new AbortController()
-  const onAbort = (): void => controller.abort(signal?.reason)
-  signal?.addEventListener('abort', onAbort, { once: true })
-  const timer = setTimeout(() => controller.abort(new Error(`discover_targets LLM timed out after ${options.timeoutMs}ms`)), options.timeoutMs)
-  if (typeof timer === 'object' && 'unref' in timer) timer.unref()
-
-  try {
-    const client = typeof options.llmClient === 'function' ? await options.llmClient() : options.llmClient
-    controller.signal.throwIfAborted()
-    if (!client) {
-      return {
-        targets: staticDiscovery.targets, newTargets: staticNew, referenceFiles: staticDiscovery.referenceFiles,
-        canFixInLoop: true, source: staticDiscovery.targets.length > 0 ? 'static' : 'none', usedLlm: false,
-      }
-    }
-
-    const promptParts: string[] = [
-      `Trigger: ${options.trigger}`,
-      `Verification commands:\n${options.commands.map((c) => `- ${c}`).join('\n')}`,
-    ]
-    if (options.goal?.trim()) {
-      promptParts.push(`Goal: ${options.goal.trim().slice(0, 2_000)}`)
-    }
-    const failingOutputs = options.checkResults
-      .filter((r) => !r.passed && !r.pending)
-      .slice(0, 3)
-      .map((r) => `Command: ${r.command} (exit=${r.exitCode ?? 'err'})\n${cleanBuildLog(r.rawOutput).cleaned.slice(-1_500)}`)
-      .join('\n\n')
-    if (failingOutputs) {
-      promptParts.push(`## Failing Check Output\n${failingOutputs}`)
-    }
-    if (staticDiscovery.scriptExcerpts.length > 0) {
-      const scriptsText = staticDiscovery.scriptExcerpts
-        .slice(0, 2)
-        .map((s) => `<check_script path="${s.file}">\n${s.content.slice(0, 4_000)}\n</check_script>`)
-        .join('\n\n')
-      promptParts.push(`## Read-Only Check Script(s)\n${scriptsText}`)
-    }
-    if (staticDiscovery.referenceExcerpts.length > 0) {
-      const refsText = staticDiscovery.referenceExcerpts
-        .slice(0, 2)
-        .map((r) => `<reference_file path="${r.file}">\n${r.content}\n</reference_file>`)
-        .join('\n\n')
-      promptParts.push(`## Referenced Read-Only Data / Spec File(s)\n${refsText}`)
-    }
-    if (currentImplFiles.length > 0) {
-      promptParts.push(`Already localized files: ${currentImplFiles.map((f) => f.file).join(', ')}`)
-    }
-    const shownFiles = editableFiles.slice(0, MAX_PROMPT_WORKSPACE_FILES)
-    promptParts.push(
-      `## Editable Workspace Files (${shownFiles.length} of ${editableFiles.length})\n`
-      + shownFiles.map((f) => `- ${f}`).join('\n'),
-    )
-
-    const response = await client.complete({
-      system: DISCOVER_SYSTEM_PROMPT,
-      prompt: promptParts.join('\n\n'),
-      responseMode: 'json',
-      signal: controller.signal,
-    })
-    controller.signal.throwIfAborted()
-
-    const plan = parseDiscoverJson(response.text)
-    const merged = new Set<string>(staticDiscovery.targets)
-    for (const candidate of plan.targetFiles) {
-      const abs = resolveInsideCwd(candidate, cwd)
-      if (!abs || !await workspaceFile(abs)) continue
-      const rel = normSlash(relative(cwd, abs))
-      if (!allowEditTests && isTestFilePath(rel)) continue
-      if (resolveAllowedFile && !await resolveAllowedFile(abs)) continue
-      merged.add(rel)
-      if (merged.size >= MAX_DISCOVERED_TARGETS) break
-    }
-    const targets = [...merged].sort((a, b) => a.localeCompare(b))
-    const targetKeys = new Set(targets.map(pathKey))
-    const mergedRefs = new Set<string>(staticDiscovery.referenceFiles.filter((file) => !targetKeys.has(pathKey(file))))
-    for (const candidate of plan.referenceFiles) {
-      if (mergedRefs.size >= MAX_REFERENCE_FILES) break
-      const abs = resolveInsideCwd(candidate, cwd)
-      if (!abs || !await workspaceFile(abs)) continue
-      const rel = normSlash(relative(cwd, abs))
-      if (!isSafeReferencePath(rel) || targetKeys.has(pathKey(rel))) continue
-      mergedRefs.add(rel)
-    }
-    const referenceFiles = [...mergedRefs].slice(0, MAX_REFERENCE_FILES)
-    const newTargets = targets.filter((file) => !existingKeys.has(pathKey(file)))
-    return {
-      targets,
-      newTargets,
-      referenceFiles,
-      canFixInLoop: plan.canFixInLoop,
-      reason: plan.reason,
-      source: 'llm',
-      usedLlm: true,
-      ...(response.usage ? { usage: response.usage } : {}),
-    }
-  } catch {
-    signal?.throwIfAborted()
-    return {
-      targets: staticDiscovery.targets,
-      newTargets: staticNew,
-      referenceFiles: staticDiscovery.referenceFiles,
-      canFixInLoop: true,
-      source: staticDiscovery.targets.length > 0 ? 'static' : 'none',
-      usedLlm: true,
-    }
-  } finally {
-    clearTimeout(timer)
-    signal?.removeEventListener('abort', onAbort)
-  }
-}
-
-export interface RequestedFilesOutcome {
-  readonly addedEditable: readonly string[]
-  readonly addedReference: readonly string[]
-}
-
-/**
- * Precondition Collector Node #3 (`fetch_requested_files`, 0-LLM):
- * Validates and classifies bounded workspace files requested on-demand by `generate_patch` (`needFiles`).
- * Editable source files join `expandedContextFiles`; read-only data/spec/test/check files join `referenceFiles`.
- */
-export async function collectRequestedFiles(options: {
-  readonly cwd: string
-  readonly requestedFiles: readonly string[]
-  readonly alreadyLoaded: readonly string[]
-  readonly checkScripts: readonly string[]
-  readonly allowEditTests: boolean
-  readonly resolveAllowedFile?: (path: string) => Promise<string | undefined>
-  readonly signal?: AbortSignal
-}): Promise<RequestedFilesOutcome> {
-  const { cwd, requestedFiles, allowEditTests, resolveAllowedFile, signal } = options
-  if (requestedFiles.length === 0) return { addedEditable: [], addedReference: [] }
-
-  const physicalCwd = await realpath(cwd)
-  const workspaceFile = async (file: string) =>
-    await isPhysicalPath(cwd, physicalCwd, file).catch(() => false) && await isRegularFile(file)
-  const loadedKeys = new Set(options.alreadyLoaded.map((f) => pathKey(normSlash(f))))
-  const scriptKeys = new Set(options.checkScripts.map((f) => pathKey(normSlash(f))))
-  const seen = new Set<string>()
-  const addedEditable: string[] = []
-  const addedReference: string[] = []
-
-  for (const raw of requestedFiles.slice(0, MAX_REQUESTED_FILES)) {
-    if (signal?.aborted) break
-    const abs = resolveInsideCwd(raw.trim(), cwd)
-    if (!abs || !await workspaceFile(abs)) continue
-    const rel = normSlash(relative(cwd, abs))
-    const key = pathKey(rel)
-    if (loadedKeys.has(key) || seen.has(key) || !isSafeReferencePath(rel)) continue
-    const text = await readFile(abs, { encoding: 'utf8', signal }).catch(() => undefined)
-    if (text === undefined || text.includes('\u0000')) continue
-    seen.add(key)
-
-    const isCheckScript = scriptKeys.has(key)
-    const isReadOnlyData = DATA_SPEC_EXT_RE.test(rel)
-    const testBlocked = !allowEditTests && isTestFilePath(rel)
-    const allowed = !isCheckScript && !isReadOnlyData && !testBlocked
-      && (!resolveAllowedFile || Boolean(await resolveAllowedFile(abs)))
-
-    if (allowed) {
-      addedEditable.push(rel)
-    } else {
-      addedReference.push(rel)
-    }
-  }
-
-  return { addedEditable, addedReference }
 }
 
 export interface ExpandContextOutcome {
@@ -691,9 +414,9 @@ export interface ExpandContextOutcome {
 }
 
 /**
- * Precondition Collector Node #2 (`expand_context`, 0-LLM):
- * Runs once after a rolled-back patch attempt to pull in deeper 2-hop implementation
- * dependencies and workspace declarations of failing anchor symbols.
+ * 0-LLM deep context expander (`expandDeepContext`):
+ * Runs once when an edit cycle makes no failure-count progress to pull in deeper 2-hop
+ * implementation dependencies and workspace declarations of failing anchor symbols.
  */
 export async function expandDeepContext(options: {
   readonly cwd: string
@@ -847,7 +570,7 @@ async function readDeclaredNodeDependencies(
 /**
  * 0-LLM pre-check fast-fail detector: catches clear non-code environment/external failures
  * (missing CLI/script, uninstalled declared dependency, OS permission/disk error, or unreachable
- * external DB/broker) so `offload_fix_loop` hands back to the main agent with 0 subagent LLM calls.
+ * external DB/broker) so the fix-loop exits immediately and notifies the agent.
  */
 export async function detectNonCodeEnvironmentFailure(
   checkResults: readonly CheckCommandResult[],

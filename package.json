@@ -1,7 +1,7 @@
 {
   "name": "dsh-fix-loop",
   "version": "0.1.0",
-  "description": "Zero-dependency self-healing fix-loop StateGraph plugin for DeepSeek Harness (DSH): sequential, context-isolated, transactional verification and repair with DSH fs/observed handoff.",
+  "description": "Zero-dependency, zero-tool inter-step fix-loop plugin for DeepSeek Harness (DSH): 0-LLM localization, DSH fs/observed sync, and automatic post-edit verification inside one shared conversation and KV Cache.",
   "license": "MIT",
   "type": "module",
   "main": "lib/index.js",
@@ -10,14 +10,6 @@
     ".": {
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
-    },
-    "./engine": {
-      "types": "./lib/engine/index.d.ts",
-      "default": "./lib/engine/index.js"
-    },
-    "./fix-loop": {
-      "types": "./lib/graphs/fix-loop/index.d.ts",
-      "default": "./lib/graphs/fix-loop/index.js"
     },
     "./package.json": "./package.json",
     "./cordis.patch.yml": "./cordis.patch.yml"
@@ -33,7 +25,6 @@
     "deepseek-harness",
     "cordis",
     "agent",
-    "stategraph",
     "fix-loop",
     "self-healing"
   ],

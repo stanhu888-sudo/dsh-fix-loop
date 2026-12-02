@@ -1,11 +1,11 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { ConfigSchema, resolveOffloadConfig } from '../src/config.js'
+import { ConfigSchema, resolveFixLoopConfig } from '../src/config.js'
 
 /**
  * Configuration wiring gate:
- * 1. The README config table and `resolveOffloadConfig({})` agree on every default.
+ * 1. The README config table and `resolveFixLoopConfig({})` agree on every default.
  * 2. Every documented field is read by runtime code (not just declared in `config.ts`).
  * 3. `ConfigSchema` applies the same defaults the resolver does.
  * 4. The shipped `cordis.patch.yml` carries no endpoint, key or token.
@@ -14,14 +14,6 @@ import { ConfigSchema, resolveOffloadConfig } from '../src/config.js'
 const ROOT = resolve(import.meta.dirname, '..')
 const README = readFileSync(join(ROOT, 'README.md'), 'utf8')
 const PATCH = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
-
-/** Derived at resolve time from `DEFAULT_OFFLOAD_MODEL`; not a user-facing knob. */
-const DERIVED_FIELDS = new Set(['llm.model'])
-
-const GROUP_HINTS: Record<string, readonly string[]> = {
-  llm: ['llm'],
-  fixLoop: ['fixloop', 'fix-loop'],
-}
 
 function walk(dir: string, out: string[] = []): string[] {
   for (const entry of readdirSync(dir)) {
@@ -42,7 +34,6 @@ function runtimeSources(): Array<[string, string]> {
 interface ConfigRow {
   readonly field: string
   readonly raw: string
-  /** Full markdown row, so a check can ask whether the cap was disclosed. */
   readonly line: string
 }
 
@@ -86,17 +77,18 @@ function leafPaths(value: unknown, prefix = ''): string[] {
     .flatMap(([key, child]) => leafPaths(child, prefix ? `${prefix}.${key}` : key))
 }
 
-const resolved = resolveOffloadConfig({})
+const resolved = resolveFixLoopConfig({})
 const rows = readmeConfigRows()
 
 describe('documented configuration is the configuration that runs', () => {
-  it('documents a realistic number of knobs', () => {
-    expect(rows.length).toBeGreaterThanOrEqual(12)
+  it('documents the exact set of minimal knobs', () => {
+    expect(rows.length).toBe(leafPaths(resolved).length)
+    expect(rows.length).toBe(3)
   })
 
   it('documents every configurable field', () => {
     const documented = new Set(rows.map((row) => row.field))
-    const undocumented = leafPaths(resolved).filter((path) => !documented.has(path) && !DERIVED_FIELDS.has(path))
+    const undocumented = leafPaths(resolved).filter((path) => !documented.has(path))
     expect(undocumented).toEqual([])
   })
 
@@ -109,7 +101,7 @@ describe('documented configuration is the configuration that runs', () => {
     expect(phantom.map((row) => row.field)).toEqual([])
   })
 
-  it('matches resolveOffloadConfig({}) for every documented default', () => {
+  it('matches resolveFixLoopConfig({}) for every documented default', () => {
     const mismatches: string[] = []
     for (const row of rows) {
       const expected = parseDefault(row.raw)
@@ -146,18 +138,15 @@ describe('documented configuration is the configuration that runs', () => {
     for (const row of rows) {
       const segments = row.field.split('.')
       const field = segments[segments.length - 1]!
-      const group = segments.length > 1 ? segments[0]! : undefined
-      const hints = group ? (GROUP_HINTS[group] ?? [group]) : []
       const accessor = new RegExp(`\\.${field}\\b`)
-      const reached = sources.some(([, text]) => accessor.test(text)
-        && (hints.length === 0 || hints.some((hint) => text.toLowerCase().includes(hint))))
+      const reached = sources.some(([, text]) => accessor.test(text))
       if (!reached) dead.push(row.field)
     }
     expect(dead).toEqual([])
   })
 
   it('never clamps a configured value with a hardcoded constant', () => {
-    const pattern = /Math\.(?:min|max)\(\s*([\d_]{2,})\s*,\s*(?:cfg|config|resolved|deps\.config)\.(\w+(?:\.\w+)?)/g
+    const pattern = /Math\.(?:min|max)\(\s*([\d_]{2,})\s*,\s*(?:cfg|config|resolved)\.(\w+(?:\.\w+)?)/g
     const offenders: string[] = []
     for (const [file, text] of runtimeSources()) {
       for (const match of text.matchAll(pattern)) {

@@ -253,9 +253,23 @@ function parseNodeTap(lines: readonly string[]): ParsedError[] {
       block.push(detail)
     }
     if (!block.some((detail) => /^\s*code:\s*['"]?ERR_ASSERTION\b/.test(detail))) continue
-    const excerpt = block.join('\n')
-    const location = /^\s*location:\s*['"]?(.+):(\d+):(\d+)['"]?\s*$/m.exec(excerpt)
-    const message = /^\s*error:\s+(.+)$/m.exec(excerpt)?.[1]?.trim() ?? testName
+    const raw = block.join('\n')
+    const location = /^\s*location:\s*['"]?(.+):(\d+):(\d+)['"]?\s*$/m.exec(raw)
+    const errorIndex = block.findIndex((detail) => /^[ \t]*error:[ \t]+/.test(detail))
+    const error = /^([ \t]*)error:[ \t]+(.+)$/.exec(block[errorIndex] ?? '')
+    const value = error?.[2]?.trim()
+    const diagnostics: string[] = []
+    if (error && /^[|>][+-]?$/.test(value ?? '')) {
+      const indent = error[1]!.length
+      for (const detail of block.slice(errorIndex + 1)) {
+        if (detail.trim() && detail.search(/\S/) <= indent) break
+        diagnostics.push(detail.slice(indent + 1))
+      }
+    } else if (value) {
+      diagnostics.push(value)
+    }
+    const message = diagnostics.shift()?.trim() || testName
+    const excerpt = diagnostics.join('\n').trim() || raw
     results.push({
       toolchain: 'node-test', category: 'test-assertion', code: 'ERR_ASSERTION', message, testName,
       ...(location?.[1] ? { location: { file: normalizePath(location[1]), line: Number(location[2]), column: Number(location[3]) } } : {}),

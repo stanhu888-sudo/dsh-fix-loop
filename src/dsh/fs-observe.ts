@@ -27,7 +27,7 @@ interface DshWorkingDirLike {
 
 /**
  * Emit official DSH `fs/observed` events via `ctx.fs` for files whose verbatim
- * source code was directly embedded into an offload tool result.
+ * source code was directly embedded into a pre-loaded fix-loop context message.
  *
  * This registers the real CAS `info.version` with `dsh-fs-observation-policy`
  * so the main agent can immediately call `edit` on those files without wasting
