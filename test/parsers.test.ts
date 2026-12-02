@@ -273,3 +273,14 @@ it.each([
     locations: expect.arrayContaining([expect.objectContaining({ file, line })]),
   }))
 })
+
+it('does not misclassify Ruff B904/B015 concise lint lines as pytest exceptions or assertions', () => {
+  const output = [
+    'src/pkg/a.py:12:9: B015 Pointless comparison. Otherwise, prepend `assert` or remove it.',
+    'src/pkg/b.py:34:13: B904 Within an `except` clause, raise exceptions with `raise ... from err`',
+    'Found 2 errors.',
+  ].join('\n')
+  const parsed = parseAndClusterErrors(cleanBuildLog(output).cleaned)
+  expect(parsed.clusters.length).toBe(2)
+  expect(parsed.clusters.every((c) => c.toolchain === 'ruff' && c.category === 'lint')).toBe(true)
+})

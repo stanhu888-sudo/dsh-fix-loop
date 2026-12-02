@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { extractCleanVerificationCommand } from '../src/dsh/shell-command.js'
+import {
+  canonicalCheckKey, extractCleanVerificationCommand, extractPromptVerificationCommands,
+  isFastStaticCheck, isSubsetCheckCommand, shellWords,
+} from '../src/dsh/shell-command.js'
 
 describe('extractCleanVerificationCommand', () => {
   it('recognizes standard test, typecheck, lint, and custom check commands', () => {
@@ -82,5 +85,19 @@ describe('extractCleanVerificationCommand', () => {
     expect(extractCleanVerificationCommand('echo hello')).toBeUndefined()
     expect(extractCleanVerificationCommand('echo pnpm test')).toBeUndefined()
     expect(extractCleanVerificationCommand('   ')).toBeUndefined()
+  })
+
+  it('extracts non-negated companion verification commands from prompts and deduplicates aliases', () => {
+    const prompt = [
+      'Run `pnpm run typecheck` and fix callers until `pnpm test` and `pnpm run test` pass.',
+      'Do not run `pytest` or `ruff check src`. Also ignore `git status`.',
+    ].join(' ')
+    expect(extractPromptVerificationCommands(prompt)).toEqual(['pnpm run typecheck', 'pnpm test'])
+    expect(canonicalCheckKey(shellWords('pnpm test')!)).toBe(canonicalCheckKey(shellWords('pnpm run test')!))
+    expect(isSubsetCheckCommand(shellWords('node --test test/plugins.test.js')!, shellWords('node --test')!)).toBe(true)
+    expect(isSubsetCheckCommand(shellWords('node --test')!, shellWords('node --test test/plugins.test.js')!)).toBe(false)
+    expect(isFastStaticCheck(shellWords('pnpm run typecheck')!)).toBe(true)
+    expect(isFastStaticCheck(shellWords('ruff check src')!)).toBe(true)
+    expect(isFastStaticCheck(shellWords('pnpm test')!)).toBe(false)
   })
 })

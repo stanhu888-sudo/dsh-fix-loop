@@ -97,18 +97,62 @@ function createRule(rule: ResolvedWorkflowRule, allowReplay: boolean): InSession
             if (step.shells.some((call) => manualPass(call) && afterAllEdits(call, step.edits))
               || !step.takeCycle(rule.id, rule.maxCycles)) return EXIT_WORKFLOW
             const run = await step.replay(initial, true)
+            const contexts = [...run.contexts]
             const check = run.check
-            const result = check ? `${check.passed ? 'PASS' : 'FAIL'} (exit=${check.exitCode ?? 'unknown'})` : `incomplete (${run.issue})`
-            const detail = check?.summaryLines.slice(0, 3) ?? []
             const summary = `${label} automatic check`
-            const message = `${summary} \`${initial.target.command.slice(0, 360)}\`: ${result}.`
-            const blocks = check && !check.passed
-              ? await context({ ...initial, output: check.rawOutput, exitCode: check.exitCode }, step) : []
-            return {
-              exit: !check || check.passed,
-              contexts: run.contexts,
-              notice: { summary, text: [message, ...detail, ...blocks].join('\n\n') },
+            if (!check) {
+              return {
+                exit: true,
+                contexts,
+                notice: { summary, text: `${summary} \`${initial.target.command.slice(0, 360)}\`: incomplete (${run.issue}).` },
+              }
             }
+            if (!check.passed) {
+              const detail = check.summaryLines.slice(0, 3)
+              const message = `${summary} \`${initial.target.command.slice(0, 360)}\`: FAIL (exit=${check.exitCode ?? 'unknown'}).`
+              const blocks = await context({ ...initial, output: check.rawOutput, exitCode: check.exitCode }, step)
+              return {
+                exit: false,
+                contexts,
+                notice: { summary, text: [message, ...detail, ...blocks].join('\n\n') },
+              }
+            }
+            const passed: Array<{ command: string; check: typeof check }> = [{ command: initial.target.command, check }]
+            for (const nextCmd of rule.then ?? []) {
+              if (step.signal.aborted) break
+              if (step.hasPassedAfterEdits(nextCmd, initial.target.cwd)) continue
+              const nextRun = await step.replayCommand(initial, nextCmd, true)
+              contexts.push(...nextRun.contexts)
+              if (!nextRun.check) {
+                return {
+                  exit: true,
+                  contexts,
+                  notice: { summary, text: `${summary} \`${nextCmd.slice(0, 360)}\`: incomplete (${nextRun.issue}).` },
+                }
+              }
+              if (!nextRun.check.passed) {
+                const detail = nextRun.check.summaryLines.slice(0, 3)
+                const passedList = passed.map((p) => `\`${p.command.slice(0, 120)}\``).join(', ')
+                const message = `${summary}: earlier gate(s) passed (${passedList}), \`${nextCmd.slice(0, 360)}\` FAIL (exit=${nextRun.check.exitCode ?? 'unknown'}).`
+                const blocks = await context({ ...initial, output: nextRun.check.rawOutput, exitCode: nextRun.check.exitCode }, step)
+                return {
+                  exit: false,
+                  contexts,
+                  notice: { summary, text: [message, ...detail, ...blocks].join('\n\n') },
+                }
+              }
+              passed.push({ command: nextCmd, check: nextRun.check })
+            }
+            if (passed.length === 1) {
+              const detail = check.summaryLines.slice(0, 3)
+              const message = `${summary} \`${initial.target.command.slice(0, 360)}\`: PASS (exit=${check.exitCode ?? 'unknown'}).`
+              return { exit: true, contexts, notice: { summary, text: [message, ...detail].join('\n\n') } }
+            }
+            const lines = [`${summary} chain (${passed.length}/${passed.length} PASS):`]
+            for (const item of passed) {
+              lines.push(`- \`${item.command.slice(0, 240)}\`: PASS (exit=${item.check.exitCode ?? 'unknown'})`)
+            }
+            return { exit: true, contexts, notice: { summary, text: lines.join('\n') } }
           },
         } : {}),
       }

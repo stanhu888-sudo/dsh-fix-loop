@@ -486,4 +486,191 @@ describe('verification workflow', () => {
     expect(envMsg.messages).toHaveLength(1)
     expect(envMsg.messages[0]!.content[0]!.text).toContain('Environment issue detected (missing-command)')
   })
+
+  it('skips initial full-file preload for located lint diagnostics, stays compact on progress, and escalates on stall', async () => {
+    const cwd = await makeTempWorkspace({
+      'src/helper.py': 'def clean(x):\n    return x.strip()\n',
+      'src/app.py': 'from .helper import clean\ndef run(x):\n    val = clean(x)\n    x == None\n    return x\n',
+    })
+    const h = createHarness({ cwd })
+    await h.preStep(1, 'Run `ruff check --select F,B src` and fix lint bugs.')
+    const command = 'ruff check --select F,B src'
+    const twoErrors = [
+      'src/app.py:3:5: F841 Local variable `val` is assigned to but never used',
+      'src/app.py:4:5: B015 Pointless comparison. Otherwise, prepend `assert` or remove it.',
+      'Found 2 errors.',
+    ].join('\n')
+    const oneError = 'src/app.py:4:5: B015 Pointless comparison. Otherwise, prepend `assert` or remove it.\nFound 1 error.'
+
+    h.postExecute('pwsh', { command }, twoErrors, { value: { exitCode: 1, cwd } })
+    const initial = await h.preStep(1)
+    expect(initial.kind === 'enter' && initial.messages).toEqual([])
+    expect(h.observedEvents).toHaveLength(0)
+
+    // Partial edit makes progress (2 -> 1): returns compact diagnostics without dumping full source files
+    h.execute.mockImplementationOnce(async ({ calls: [call] }) => ({
+      results: [{
+        callId: call!.id, result: {
+          isError: false, value: { kind: 'foreground', cwd, exitCode: 1 },
+          content: [{ type: 'text', text: oneError }],
+        },
+      }],
+      additionalContexts: [], concluded: false,
+    }))
+    h.postExecute('edit', { file_path: 'src/app.py' }, 'edited')
+    const progress = await h.preStep(1)
+    expect(progress.kind === 'enter' && progress.messages).toHaveLength(1)
+    const progressText = progress.kind === 'enter' && progress.messages[0]!.content[0]!.type === 'text'
+      ? progress.messages[0]!.content[0]!.text : ''
+    expect(progressText).toContain('failures 2 → 1')
+    expect(progressText).toContain('## Remaining Diagnostics')
+    expect(progressText).not.toContain('<file path="src/app.py"')
+
+    // Stalled edit (1 -> 1): escalates and preloads full source file with fs/observed
+    h.execute.mockImplementationOnce(async ({ calls: [call] }) => ({
+      results: [{
+        callId: call!.id, result: {
+          isError: false, value: { kind: 'foreground', cwd, exitCode: 1 },
+          content: [{ type: 'text', text: oneError }],
+        },
+      }],
+      additionalContexts: [], concluded: false,
+    }))
+    h.postExecute('edit', { file_path: 'src/app.py' }, 'edited')
+    const stalled = await h.preStep(1)
+    expect(stalled.kind === 'enter' && stalled.messages).toHaveLength(1)
+    const stalledText = stalled.kind === 'enter' && stalled.messages[0]!.content[0]!.type === 'text'
+      ? stalled.messages[0]!.content[0]!.text : ''
+    expect(stalledText).toContain('<file path="src/app.py"')
+    expect(h.observedEvents.length).toBeGreaterThanOrEqual(1)
+  })
+
+  it('chains companion verification gates after edits and hands off when a companion fails', async () => {
+    const cwd = await makeTempWorkspace({
+      'package.json': JSON.stringify({
+        name: 'chain-demo',
+        type: 'module',
+        scripts: { typecheck: 'tsc --noEmit', test: 'node --test' },
+      }),
+      'src/types.js': 'export const bad = 1\n',
+      'src/math.js': 'export function sum(a, b) { return a - b }\n',
+      'test/math.test.js': [
+        "import test from 'node:test'",
+        "import assert from 'node:assert/strict'",
+        "import { sum } from '../src/math.js'",
+        "test('sum', () => assert.equal(sum(2, 3), 5))",
+        '',
+      ].join('\n'),
+    })
+    const h = createHarness({ cwd })
+    await h.preStep(1, 'Run `pnpm run typecheck` and fix until `pnpm run typecheck` and `pnpm test` pass. Do not run `pnpm run missing`.')
+
+    // 1. Primary typecheck fails -> preloads src/types.js
+    h.postExecute('pwsh', { command: 'pnpm run typecheck' }, 'src/types.js(1,1): error TS2322: bad type', { value: { exitCode: 2, cwd } })
+    const initial = await h.preStep(1)
+    expect(initial.kind === 'enter' && initial.messages).toHaveLength(1)
+
+    // 2. Edit fixes typecheck, auto-replay passes typecheck AND immediately chains `pnpm test` which FAILS!
+    const realTestFail = await runChecksSequentially(['node --test'], cwd, 20_000)
+    const testFailOut = realTestFail.results[0]!.rawOutput
+    h.execute
+      .mockImplementationOnce(async ({ calls: [call] }) => ({
+        results: [{
+          callId: call!.id, result: {
+            isError: false, value: { kind: 'foreground', cwd, exitCode: 0 },
+            content: [{ type: 'text', text: '' }],
+          },
+        }],
+        additionalContexts: [], concluded: false,
+      }))
+      .mockImplementationOnce(async ({ calls: [call] }) => ({
+        results: [{
+          callId: call!.id, result: {
+            isError: false, value: { kind: 'foreground', cwd, exitCode: 1 },
+            content: [{ type: 'text', text: testFailOut }],
+          },
+        }],
+        additionalContexts: [], concluded: false,
+      }))
+    h.postExecute('edit', { file_path: 'src/math.js' }, 'edited')
+    const handoff = await h.preStep(1)
+    expect(h.execute).toHaveBeenCalledTimes(2)
+    expect(JSON.parse(h.execute.mock.calls[0]![0].calls[0]!.arguments).command).toBe('pnpm run typecheck')
+    expect(JSON.parse(h.execute.mock.calls[1]![0].calls[0]!.arguments).command).toBe('pnpm test')
+    const handoffText = handoff.kind === 'enter' && handoff.messages[0]!.content[0]!.type === 'text'
+      ? handoff.messages[0]!.content[0]!.text : ''
+    expect(handoffText).toContain('Passed earlier gate(s): `pnpm run typecheck`')
+    expect(handoffText).toContain('Auto-verified companion gate `pnpm test`: FAIL')
+    expect(handoffText).toContain('<file path="src/math.js"')
+
+    // 3. Edit fixes math.js -> replays active `pnpm test` PASS AND re-chains `pnpm run typecheck` PASS -> 2/2 combined receipt!
+    h.execute
+      .mockImplementationOnce(async ({ calls: [call] }) => ({
+        results: [{
+          callId: call!.id, result: {
+            isError: false, value: { kind: 'foreground', cwd, exitCode: 0 },
+            content: [{ type: 'text', text: '# pass 1\n# fail 0' }],
+          },
+        }],
+        additionalContexts: [], concluded: false,
+      }))
+      .mockImplementationOnce(async ({ calls: [call] }) => ({
+        results: [{
+          callId: call!.id, result: {
+            isError: false, value: { kind: 'foreground', cwd, exitCode: 0 },
+            content: [{ type: 'text', text: '' }],
+          },
+        }],
+        additionalContexts: [], concluded: false,
+      }))
+    h.postExecute('edit', { file_path: 'src/math.js' }, 'edited again')
+    const final = await h.preStep(1)
+    expect(h.execute).toHaveBeenCalledTimes(4)
+    const finalText = final.kind === 'enter' && final.messages[0]!.content[0]!.type === 'text'
+      ? final.messages[0]!.content[0]!.text : ''
+    expect(finalText).toContain('Auto-verified verification chain (2/2 PASS)')
+    expect(finalText).toContain('`pnpm test`')
+    expect(finalText).toContain('`pnpm run typecheck`')
+  })
+
+  it('follows through on companion gate after a clean post-edit pass, but stays silent when no edits occurred', async () => {
+    const cwd = await makeTempWorkspace({
+      'package.json': JSON.stringify({
+        name: 'clean-chain',
+        type: 'module',
+        scripts: { typecheck: 'tsc --noEmit', test: 'node --test' },
+      }),
+      'src/feature.js': 'export const ok = true\n',
+    })
+    const h = createHarness({ cwd })
+
+    // No edits occurred -> clean check must NOT trigger companion follow-through
+    await h.preStep(1, 'Check `pnpm run typecheck` and `pnpm test` without editing.')
+    h.postExecute('pwsh', { command: 'pnpm run typecheck' }, '', { value: { exitCode: 0, cwd } })
+    const noEdit = await h.preStep(1)
+    expect(h.execute).not.toHaveBeenCalled()
+    expect(noEdit.kind === 'enter' && noEdit.messages).toEqual([])
+
+    // Turn with edits -> passing `pnpm run typecheck` immediately chains `pnpm test`
+    h.emitTurnEnd()
+    await h.preStep(2, 'Add a helper, then run `pnpm run typecheck` and `pnpm test` to verify.')
+    h.postExecute('write', { file_path: 'src/feature.js' }, 'written')
+    await h.preStep(2)
+    h.execute.mockImplementationOnce(async ({ calls: [call] }) => ({
+      results: [{
+        callId: call!.id, result: {
+          isError: false, value: { kind: 'foreground', cwd, exitCode: 0 },
+          content: [{ type: 'text', text: '# pass 1\n# fail 0' }],
+        },
+      }],
+      additionalContexts: [], concluded: false,
+    }))
+    h.postExecute('pwsh', { command: 'pnpm run typecheck' }, '', { value: { exitCode: 0, cwd } })
+    const follow = await h.preStep(2)
+    expect(h.execute).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(h.execute.mock.calls[0]![0].calls[0]!.arguments).command).toBe('pnpm test')
+    const followText = follow.kind === 'enter' && follow.messages[0]!.content[0]!.type === 'text'
+      ? follow.messages[0]!.content[0]!.text : ''
+    expect(followText).toContain('Auto-verified `pnpm test`: PASS')
+  })
 })

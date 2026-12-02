@@ -261,4 +261,43 @@ describe('workflow rules and scheduling', () => {
     expect(text).not.toMatch(/OUTSIDE_BYTES|LOCAL_SECRET/)
     expect(h.observedEvents).toHaveLength(0)
   })
+
+  it('chains project rule `then` verification commands after trigger replay passes and validates schema', async () => {
+    expect(() => ConfigSchema({ workflows: [{ ...rule, afterEdit: undefined, then: ['node scripts/check-schema.mjs'] }] })).toThrow()
+    expect(() => ConfigSchema({ workflows: [{ ...rule, then: ['rm -rf /'] }] })).toThrow()
+    const cwd = await makeTempWorkspace({
+      ...project,
+      'scripts/check-two.mjs': 'process.exitCode = 0\n',
+    })
+    const chainedRule: WorkflowRule = { ...rule, then: ['node scripts/check-two.mjs'] }
+    const h = createHarness({ cwd, config: { workflows: [chainedRule] } })
+    await h.preStep(1, 'Fix schema check.')
+    h.postExecute('pwsh', { command }, 'failed', { value: { exitCode: 1, cwd } })
+    expect((await notice(h))[0]).toContain('Team contract')
+
+    h.execute
+      .mockImplementationOnce(async ({ calls: [call] }) => ({
+        results: [{
+          callId: call!.id, result: {
+            isError: false, value: { kind: 'foreground', cwd, exitCode: 0 },
+            content: [{ type: 'text', text: 'schema ok' }],
+          },
+        }],
+        additionalContexts: [], concluded: false,
+      }))
+      .mockImplementationOnce(async ({ calls: [call] }) => ({
+        results: [{
+          callId: call!.id, result: {
+            isError: false, value: { kind: 'foreground', cwd, exitCode: 0 },
+            content: [{ type: 'text', text: 'check-two ok' }],
+          },
+        }],
+        additionalContexts: [], concluded: false,
+      }))
+    h.postExecute('edit', { file_path: 'src/target.ts' }, 'edited')
+    const [chainedNotice] = await notice(h)
+    expect(h.execute).toHaveBeenCalledTimes(2)
+    expect(chainedNotice).toContain('chain (2/2 PASS)')
+    expect(chainedNotice).toContain('node scripts/check-two.mjs')
+  })
 })

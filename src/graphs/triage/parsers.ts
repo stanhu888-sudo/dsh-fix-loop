@@ -458,6 +458,7 @@ function parsePytestPython(lines: readonly string[]): ParsedError[] {
       const line = lines[i] ?? ''
       const loc = pyInlineLocRe.exec(line)
       if (!loc?.[1] || !loc[2] || !loc[3]) continue
+      if (/^\d+:\s*(?:[A-Z]{1,5}\d{3,4}\b|error:)/i.test(loc[3])) continue
       if (!/(?:Error|Exception|assert|FAILED)/i.test(loc[3])) continue
       const category: FailureCategory = /AssertionError|assert/i.test(loc[3]) ? 'test-assertion' : 'runtime-exception'
       results.push({

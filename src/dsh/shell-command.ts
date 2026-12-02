@@ -152,6 +152,73 @@ export function extractCleanVerificationCommand(rawCommand: string): string | un
   return clean && verificationWords(clean.words) ? clean.command : undefined
 }
 
+export function isVerificationCommand(rawCommand: string, custom = false): boolean {
+  const clean = cleanCommand(rawCommand)
+  return Boolean(clean && !clean.clipped && verificationWords(clean.words, custom))
+}
+
+export function canonicalCheckKey(words: readonly string[]): string {
+  const { executable, args, directory, packageManager } = commandShape(words)
+  if (packageManager) {
+    const normalized = args[0]?.toLowerCase() === 'run' && args.length >= 2 ? args.slice(1) : args
+    return [executable, directory ?? '', ...normalized].join('\0')
+  }
+  return [executable, directory ?? '', ...args].join('\0')
+}
+
+export function isFastStaticCheck(words: readonly string[]): boolean {
+  const { executable, args, packageManager } = commandShape(words)
+  const verb = (args[0] ?? '').toLowerCase()
+  if (packageManager) {
+    const script = (verb === 'run' ? args[1] : verb) ?? ''
+    return /^(?:typecheck|lint|tsc|eslint|check|build|validate)(?::[\w.-]+)?$/i.test(script)
+  }
+  if (executable === 'cargo') return /^(?:check|clippy|build)$/.test(verb)
+  if (executable === 'go') return /^(?:vet|build)$/.test(verb)
+  return /^(?:tsc|typecheck|eslint|oxlint|biome|flake8|mypy|ruff|pyright|pylint|golangci-lint|vite|webpack|tsup|rollup|esbuild|semgrep|terraform|helm|ajv|spectral|redocly|swagger-cli)$/.test(executable)
+}
+
+/** Package.json script name that must exist when the command invokes a script rather than a known CLI binary. */
+export function requiredPackageScript(words: readonly string[]): string | undefined {
+  const { args, packageManager } = commandShape(words)
+  if (!packageManager) return undefined
+  const verb = (args[0] ?? '').toLowerCase()
+  if (verb === 'run') return args[1] || undefined
+  return verb && !CHECK_TOOL.test(verb) ? verb : undefined
+}
+
+/** True when `sub` is a narrower target of `sup` (e.g. `node --test a.test.js` vs `node --test`). */
+export function isSubsetCheckCommand(sub: readonly string[], sup: readonly string[]): boolean {
+  if (!sup.length || sub.length <= sup.length) return false
+  if (!sup.every((word, index) => word === sub[index])) return false
+  return sub.slice(sup.length).some((arg) => !arg.startsWith('-'))
+}
+
+const PROMPT_NEGATION = /(?:\b(?:do not|don't|never|without|skip|avoid|except|no)\b|不要|不用|别跑|不要跑|禁止|无需|不要运行)/i
+
+/** Extract clean, non-negated verification commands explicitly named in backticks in the user prompt. */
+export function extractPromptVerificationCommands(prompt: string): string[] {
+  const found: string[] = []
+  const seen = new Set<string>()
+  const tick = /`([^`\r\n]{2,200})`/g
+  for (let match = tick.exec(prompt); match; match = tick.exec(prompt)) {
+    const raw = match[1]?.trim() ?? ''
+    const clean = extractCleanVerificationCommand(raw)
+    if (!clean || clean !== raw) continue
+    const before = prompt.slice(Math.max(0, match.index - 56), match.index)
+    const clause = before.split(/[.!?;。\n]/).at(-1) ?? before
+    if (PROMPT_NEGATION.test(clause)) continue
+    const words = shellWords(clean)
+    if (!words) continue
+    const key = canonicalCheckKey(words)
+    if (seen.has(key)) continue
+    seen.add(key)
+    found.push(clean)
+    if (found.length >= 4) break
+  }
+  return found
+}
+
 export function isShellTool(name: string): boolean {
   return NATIVE_SHELL_TOOLS.has(name)
 }

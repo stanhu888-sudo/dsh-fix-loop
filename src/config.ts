@@ -1,5 +1,5 @@
 import z from '@deepseek-ai/schemastery'
-import { shellWords } from './dsh/shell-command.js'
+import { isVerificationCommand, shellWords } from './dsh/shell-command.js'
 
 export interface WorkflowRule {
   readonly id: string
@@ -8,6 +8,7 @@ export interface WorkflowRule {
   readonly trigger: { readonly prefix: string; readonly exit: 'non-zero' | 'zero' }
   readonly preload?: { readonly files?: readonly string[]; readonly autoLocate?: 'errors' | 'diff' }
   readonly afterEdit?: 'replay-trigger'
+  readonly then?: readonly string[]
   readonly maxCycles?: number
 }
 
@@ -58,11 +59,24 @@ export function validateWorkflowRules(input: unknown): ResolvedWorkflowRule[] {
   return Array.from(input, (value, index) => {
     const invalid = () => new Error(`Invalid workflow rule ${index + 1}`)
     const rule = objectRecord(value)
-    if (!rule || !onlyKeys(rule, ['id', 'enabled', 'priority', 'trigger', 'preload', 'afterEdit', 'maxCycles'])) throw invalid()
+    if (!rule || !onlyKeys(rule, ['id', 'enabled', 'priority', 'trigger', 'preload', 'afterEdit', 'then', 'maxCycles'])) throw invalid()
     const { id, enabled = true, priority = 200, maxCycles = 2, afterEdit } = rule
     if (typeof id !== 'string' || !/^[a-z][a-z0-9-]{0,47}$/.test(id) || ids.has(id) || BUILTIN_IDS.has(id)
       || typeof enabled !== 'boolean' || !integerIn(priority, 0, 1000) || !integerIn(maxCycles, 1, 10)
       || (afterEdit !== undefined && afterEdit !== 'replay-trigger')) throw invalid()
+
+    let then: readonly string[] | undefined
+    if (rule.then !== undefined) {
+      if (afterEdit !== 'replay-trigger' || !Array.isArray(rule.then) || rule.then.length > 3) throw invalid()
+      const cleaned: string[] = []
+      for (const item of rule.then) {
+        if (typeof item !== 'string' || item.length > 512) throw invalid()
+        const trimmed = item.trim()
+        if (!trimmed || !isVerificationCommand(trimmed, true)) throw invalid()
+        cleaned.push(trimmed)
+      }
+      then = cleaned
+    }
 
     const trigger = objectRecord(rule.trigger)
     if (!trigger || !onlyKeys(trigger, ['prefix', 'exit'])) throw invalid()
@@ -81,7 +95,7 @@ export function validateWorkflowRules(input: unknown): ResolvedWorkflowRule[] {
       preload = { files, autoLocate }
     }
     ids.add(id)
-    return { id, enabled, priority, maxCycles, trigger: { prefix: prefix.trim(), exit }, preload, afterEdit }
+    return { id, enabled, priority, maxCycles, trigger: { prefix: prefix.trim(), exit }, preload, afterEdit, ...(then?.length ? { then } : {}) }
   })
 }
 

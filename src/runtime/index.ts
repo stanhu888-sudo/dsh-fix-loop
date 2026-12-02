@@ -8,10 +8,11 @@ import type { ResolvedFixLoopConfig } from '../config.js'
 import { observeFilesInSession } from '../dsh/fs-observe.js'
 import { matchSessionKnownSources } from '../dsh/session-sources.js'
 import {
-  allowsCustomReplay, commandDirectory, isShellTool, localCheckScript, observeShell, replayVerification,
-  type ShellObservation, type VerificationReplay,
+  allowsCustomReplay, canonicalCheckKey, commandDirectory, isShellTool, isVerificationCommand,
+  localCheckScript, observeShell, replayVerification, shellWords, verificationOutcome,
+  type ShellObservation, type ShellTarget, type VerificationReplay,
 } from '../dsh/shell-command.js'
-import { openWorkspace, resolveScopedPath, sourceFingerprint, type WorkspaceFiles } from '../graphs/scoped-files.js'
+import { openWorkspace, pathKey, resolveScopedPath, sourceFingerprint, type WorkspaceFiles } from '../graphs/scoped-files.js'
 import type { LocalizedSourceFile } from '../graphs/verify-loop/types.js'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -54,12 +55,17 @@ export interface StepContext {
   readonly shells: readonly ShellCall[]
   readonly edits: readonly Order[]
   readonly signal: AbortSignal
+  readonly prompt: string
+  readonly edited: boolean
   readonly readOnly: boolean
   readonly editing: boolean
+  readonly turnChecks: readonly ShellCall[]
   known(): ReturnType<typeof matchSessionKnownSources>
   inScope(shell: ShellCall): Promise<boolean>
+  hasPassedAfterEdits(command: string, cwd: string): boolean
   observe(exec: ToolExecution, sources: readonly LocalizedSourceFile[]): Promise<ReadonlySet<string>>
   replay(call: ShellCall, custom?: boolean): Promise<VerificationReplay>
+  replayCommand(base: ShellCall, command: string, custom?: boolean): Promise<VerificationReplay>
   takeCycle(workflowId: string, maxCycles?: number): boolean
 }
 
@@ -91,16 +97,23 @@ export const EXIT_WORKFLOW = { exit: true } as const
 interface TurnState {
   turn?: number
   readonly root: string
+  readonly prompt: string
   readonly intent: Intent
   readonly observed: WeakSet<ShellCall>
   readonly order: Map<ToolCallId, Order>
   readonly cycles: Map<string, number>
   readonly shells: ShellCall[]
   readonly edits: Order[]
+  readonly turnChecks: Map<string, ShellCall>
+  readonly passedKeys: Set<string>
   totalCycles: number
   edited: boolean
   active?: WorkflowRun
   custom?: readonly InSessionWorkflow[]
+}
+
+function checkKey(words: readonly string[], cwd: string): string {
+  return canonicalCheckKey(words) + '\0' + pathKey(cwd)
 }
 
 function sessionCwd(ctx: Context, agent: Agent): string {
@@ -110,10 +123,10 @@ function sessionCwd(ctx: Context, agent: Agent): string {
   return resolve(wd?.get?.(agent.session) || process.cwd())
 }
 
-function newTurn(root: string, intent: Intent, turn?: number): TurnState {
+function newTurn(root: string, prompt: string, intent: Intent, turn?: number): TurnState {
   return {
-    turn, root, intent, observed: new WeakSet(), order: new Map(), cycles: new Map(),
-    shells: [], edits: [], totalCycles: 0, edited: false,
+    turn, root, prompt, intent, observed: new WeakSet(), order: new Map(), cycles: new Map(),
+    shells: [], edits: [], turnChecks: new Map(), passedKeys: new Set(), totalCycles: 0, edited: false,
   }
 }
 
@@ -152,10 +165,11 @@ export function registerWorkflows(
     if (!agent || exec.signal.aborted || replays.has(exec.callId) || replays.has(exec.rootCallId)) return
     const mutation = MUTATIONS.has(exec.name) && !result.isError
     if (!mutation && !isShellTool(exec.name)) return
-    const state = turns.get(agent.session) ?? newTurn(sessionCwd(ctx, agent), 'unspecified')
+    const state = turns.get(agent.session) ?? newTurn(sessionCwd(ctx, agent), '', 'unspecified')
     const order = state.order.get(exec.callId) ?? {}
     if (mutation) {
       state.edited = true
+      state.passedKeys.clear()
       state.edits.push(order)
     } else {
       const shell = observeShell(exec, result, sessionCwd(ctx, agent))
@@ -176,7 +190,7 @@ export function registerWorkflows(
     const state = turns.get(session)
     if (request || !state || state.turn !== undefined && state.turn !== turn) {
       const text = request?.content.flatMap((block) => block.type === 'text' ? [block.text] : []).join('\n') ?? ''
-      turns.set(session, newTurn(sessionCwd(ctx, agent), intentOf(text), turn))
+      turns.set(session, newTurn(sessionCwd(ctx, agent), text, intentOf(text), turn))
       return decision
     }
     state.turn = turn
@@ -184,21 +198,72 @@ export function registerWorkflows(
     const shells = state.shells.splice(0).sort((a, b) => (a.order.start ?? Infinity) - (b.order.start ?? Infinity))
     const edits = state.edits.splice(0)
     state.order.clear()
+    for (const shell of shells) {
+      const outcome = verificationOutcome(shell)
+      if (!outcome) continue
+      const key = checkKey(shell.words, shell.target.cwd)
+      state.turnChecks.set(key, shell)
+      if (afterAllEdits(shell, edits)) {
+        if (outcome.check.passed) state.passedKeys.add(key)
+        else state.passedKeys.delete(key)
+      }
+    }
     if (!shells.length && !(state.active && edits.length)) return decision
     const files = await openWorkspace(state.root).catch(() => undefined)
     if (!files || signal.aborted) return decision
 
-    const readOnly = state.intent === 'read-only'
+    const currentState = state
+    const workspace = files
+    const readOnly = currentState.intent === 'read-only'
     let known: ReturnType<typeof matchSessionKnownSources> | undefined
     const inScope = async (shell: ShellCall) =>
-      await files.directory(shell.target.cwd) && await files.directory(commandDirectory(shell.words, shell.target.cwd))
+      await workspace.directory(shell.target.cwd) && await workspace.directory(commandDirectory(shell.words, shell.target.cwd))
+
+    const executeTarget = async (
+      base: ShellCall,
+      target: ShellTarget,
+      words: readonly string[],
+      custom: boolean,
+    ): Promise<VerificationReplay> => {
+      if (readOnly || signal.aborted || !currentState.observed.has(base)) {
+        return { contexts: [], issue: 'the original check is unavailable for automatic replay' }
+      }
+      const cmdDir = commandDirectory(words, target.cwd)
+      const script = localCheckScript(words)
+      if (!resolveScopedPath(currentState.root, target.cwd) || !resolveScopedPath(currentState.root, cmdDir)
+        || !await workspace.directory(target.cwd) || !await workspace.directory(cmdDir)
+        || (script && !await workspace.file(resolve(cmdDir, script)))) {
+        return { contexts: [], issue: 'the check or its working directory is outside the physical workspace' }
+      }
+      const id = `dsh-interstep-${randomUUID()}` as ToolCallId
+      replays.add(id)
+      try {
+        const res = await replayVerification(ctx.tools, agent, target, id, config.checkTimeoutMs, signal, custom)
+        if (res.check) {
+          const key = checkKey(words, target.cwd)
+          if (res.check.passed) currentState.passedKeys.add(key)
+          else currentState.passedKeys.delete(key)
+        }
+        return res
+      } finally {
+        replays.delete(id)
+      }
+    }
+
     const step: StepContext = {
       files, shells, edits, readOnly, signal,
+      prompt: state.prompt,
+      edited: state.edited,
       editing: !readOnly && (state.intent === 'edit' || state.edited),
+      turnChecks: [...state.turnChecks.values()],
       known: () => known ??= matchSessionKnownSources(
         [...(session.deriveMessages?.() ?? []), ...decision.messages], state.root,
       ),
       inScope,
+      hasPassedAfterEdits(command, cwd) {
+        const words = shellWords(command)
+        return Boolean(words && state.passedKeys.has(checkKey(words, cwd)))
+      },
       async observe(exec, sources) {
         if (readOnly || signal.aborted || !sources.length) return new Set()
         const expected = new Map(sources.filter((source) => !source.isTestFile).map((source) =>
@@ -209,20 +274,17 @@ export function registerWorkflows(
         })
       },
       async replay(call, custom = false) {
-        if (readOnly || signal.aborted || !state.observed.has(call) || (custom && !allowsCustomReplay(call))) {
+        if (custom && !allowsCustomReplay(call)) {
           return { contexts: [], issue: 'the original check is unavailable for automatic replay' }
         }
-        const script = localCheckScript(call.words)
-        if (!await inScope(call) || (script && !await files.file(resolve(commandDirectory(call.words, call.target.cwd), script)))) {
-          return { contexts: [], issue: 'the check or its working directory is outside the physical workspace' }
+        return executeTarget(call, call.target, call.words, custom)
+      },
+      async replayCommand(base, command, custom = false) {
+        const words = shellWords(command)
+        if (!words || !isVerificationCommand(command, custom)) {
+          return { contexts: [], issue: 'the companion check is not a safe verification command' }
         }
-        const id = `dsh-interstep-${randomUUID()}` as ToolCallId
-        replays.add(id)
-        try {
-          return await replayVerification(ctx.tools, agent, call.target, id, config.checkTimeoutMs, signal, custom)
-        } finally {
-          replays.delete(id)
-        }
+        return executeTarget(base, { ...base.target, command }, words, custom)
       },
       takeCycle(id, maxCycles = config.maxAutoVerifyCycles) {
         const used = state.cycles.get(id) ?? 0
