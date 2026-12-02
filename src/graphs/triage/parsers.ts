@@ -837,7 +837,7 @@ export function parseAndClusterErrors(cleanedOutput: string, maxClusters = 6): P
     ]
     for (const loc of allLocs) {
       const locKey = `${loc.file}:${loc.line ?? 0}`
-      if (!entry.locSeen.has(locKey) && entry.locations.length < 8) {
+      if (!entry.locSeen.has(locKey) && entry.locations.length < 24) {
         entry.locSeen.add(locKey)
         entry.locations.push(loc)
       }

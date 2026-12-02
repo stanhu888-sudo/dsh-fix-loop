@@ -80,6 +80,85 @@ describe('localizeFailures', () => {
     expect(testFile?.isComplete).toBe(true)
     expect(localized.failingAssertions.length).toBeGreaterThan(0)
   })
+
+  it('promotes all multi-file compiler error locations to Tier 1 and surfaces their shared imported definition', async () => {
+    const files: Record<string, string> = {
+      'package.json': JSON.stringify({ name: 'tsc-multi', type: 'module' }),
+      'src/api.ts': 'export class ApiError extends Error {\n  constructor(public opts: { status: number; message?: string }) {\n    super(opts.message)\n  }\n}\n',
+    }
+    const tscLines: string[] = []
+    for (let i = 1; i <= 8; i++) {
+      const rel = `src/mod_${i}.ts`
+      files[rel] = `import { ApiError } from './api'\nexport const fail${i} = () => new ApiError(400, 'bad')\nexport const fail${i}b = () => new ApiError(401, 'bad2')\n`
+      tscLines.push(`${rel}(2,31): error TS2554: Expected 1 arguments, but got 2.`)
+      tscLines.push(`${rel}(3,32): error TS2554: Expected 1 arguments, but got 2.`)
+    }
+    const cwd = await makeTempProject(files)
+    const localized = await localizeFailures({
+      cwd,
+      checkResults: [fakeFail(tscLines.join('\n'), 'pnpm exec tsc --noEmit')],
+      allowEditTests: false,
+    })
+
+    const localizedPaths = localized.implFiles.map((f) => f.file)
+    for (let i = 1; i <= 8; i++) {
+      expect(localizedPaths).toContain(`src/mod_${i}.ts`)
+    }
+    expect(localizedPaths).toContain('src/api.ts')
+    expect(localized.implFiles.every((f) => f.isComplete)).toBe(true)
+  })
+
+  it('prioritizes direct Python test imports over alphabetically earlier transitive _helper modules', async () => {
+    const cwd = await makeTempProject({
+      'src/pkg/__init__.py': '',
+      'src/pkg/_parser.py': 'def parse(s):\n    return s\n',
+      'src/pkg/_tokenizer.py': 'def tokenize(s):\n    return [s]\n',
+      'src/pkg/version.py': 'from ._parser import parse\ndef parse_version(v):\n    return parse(v)\n',
+      'src/pkg/specifiers.py': 'from ._tokenizer import tokenize\ndef parse_spec(s):\n    return tokenize(s)\n',
+      'src/pkg/markers.py': 'from ._parser import parse\nfrom ._tokenizer import tokenize\ndef eval_marker(m):\n    return (parse(m), tokenize(m))\n',
+      'src/pkg/requirements.py': 'from ._parser import parse\nfrom ._tokenizer import tokenize\ndef parse_req(r):\n    return (parse(r), tokenize(r))\n',
+      'src/pkg/utils.py': 'def norm(name):\n    return name.lower()\n',
+      'tests/test_pkg.py': [
+        'import unittest',
+        'from pkg.version import parse_version',
+        'from pkg.specifiers import parse_spec',
+        'from pkg.markers import eval_marker',
+        'from pkg.requirements import parse_req',
+        'from pkg.utils import norm',
+        '',
+        'class TestPkg(unittest.TestCase):',
+        '    def test_all(self):',
+        '        self.assertEqual(parse_version("1"), "2")',
+        '        self.assertEqual(parse_spec("1"), ["2"])',
+        '        self.assertEqual(eval_marker("a"), ("b", ["b"]))',
+        '        self.assertEqual(parse_req("x"), ("y", ["y"]))',
+        '        self.assertEqual(norm("A"), "b")',
+        '',
+      ].join('\n'),
+    })
+
+    const rawOutput = [
+      'FAIL: test_all (test_pkg.TestPkg.test_all)',
+      'Traceback (most recent call last):',
+      `  File "${join(cwd, 'tests', 'test_pkg.py')}", line 10, in test_all`,
+      '    self.assertEqual(parse_version("1"), "2")',
+      "AssertionError: '1' != '2'",
+      'FAILED (failures=1)',
+    ].join('\n')
+
+    const localized = await localizeFailures({
+      cwd,
+      checkResults: [fakeFail(rawOutput, 'python -m unittest discover -s tests')],
+      allowEditTests: false,
+    })
+
+    const localizedPaths = localized.implFiles.map((f) => f.file)
+    expect(localizedPaths).toContain('src/pkg/version.py')
+    expect(localizedPaths).toContain('src/pkg/specifiers.py')
+    expect(localizedPaths).toContain('src/pkg/markers.py')
+    expect(localizedPaths).toContain('src/pkg/requirements.py')
+    expect(localizedPaths).toContain('src/pkg/utils.py')
+  })
 })
 
 describe('0-LLM discoverTargetScope & extractLocalCheckScripts', () => {

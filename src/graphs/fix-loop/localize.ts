@@ -24,7 +24,7 @@ const MAX_FULL_IMPL_CHARS = 24_000
 const MAX_IMPL_FILES = 4
 const MAX_SHARED_TEST_IMPL_FILES = 6
 const MAX_EXPLICIT_IMPL_FILES = 16
-const MAX_TOTAL_IMPL_CHARS = 28_000
+const MAX_TOTAL_IMPL_CHARS = 38_000
 const MAX_TEST_CONTEXT_FILES = 12
 const MAX_TEST_EXCERPT_CHARS = 4_200
 const MAX_REFERENCE_FILES = 4
@@ -265,6 +265,11 @@ export function extractFailureAnchorSymbols(
         if (!sym || SYMBOL_STOPWORDS.has(sym)) continue
         counts.set(sym, (counts.get(sym) ?? 0) + (isMarked ? 5 : 2))
       }
+      for (const m of line.matchAll(/\.([a-zA-Z_$][a-zA-Z0-9_$]{2,40})(?!\s*\()/g)) {
+        const sym = m[1]
+        if (!sym || SYMBOL_STOPWORDS.has(sym)) continue
+        counts.set(sym, (counts.get(sym) ?? 0) + (isMarked ? 4 : 2))
+      }
     }
   }
 
@@ -486,6 +491,7 @@ export async function localizeFailures(options: {
   // Step 1: Parse errors across all failing checks, preserving per-file breadth so no failing module is dropped!
   const allAssertions: FailingAssertionItem[] = []
   const fileErrorLines = new Map<string, number[]>()
+  const compilerErrorFiles = new Set<string>()
   const perFileAssertionCount = new Map<string, number>()
 
   for (const check of failingChecks) {
@@ -526,12 +532,16 @@ export async function localizeFailures(options: {
           excerpt: c.excerpt.slice(0, 700),
         })
 
+        const isCompilerCluster = c.category === 'type' || c.category === 'syntax' || c.category === 'lint'
         for (const loc of c.locations) {
           const abs = await resolveDiagnostic(loc.file, check.command)
           if (!abs) continue
           const arr = fileErrorLines.get(abs) ?? []
           if (loc.line !== undefined) arr.push(loc.line)
           fileErrorLines.set(abs, arr)
+          if (isCompilerCluster && !isTestFilePath(relative(cwd, abs))) {
+            compilerErrorFiles.add(abs)
+          }
         }
       }
     } else if (parsed.fallbackTail.trim().length > 0) {
@@ -638,7 +648,7 @@ export async function localizeFailures(options: {
   }
 
   // Track which non-test files were direct primary error locations (e.g. tsc errors) vs secondary stack frames
-  const primaryErrorFiles = new Set<string>()
+  const primaryErrorFiles = new Set<string>(compilerErrorFiles)
   for (const a of allAssertions) {
     if (a.file) {
       const abs = resolveInsideCwd(a.file, cwd)
@@ -755,7 +765,7 @@ export async function localizeFailures(options: {
         tier1ImplPaths.push(resolved)
         promotedSameDir = true
       } else if (testFileLines.size === 1 && !isGenericFramework) {
-        addImpl(resolved, 2, 90, `directly imported by failing test ${rel}`, [], testAbs)
+        addImpl(resolved, 2, 115, `directly imported by failing test ${rel}`, [], testAbs)
         sharedTestImports.add(resolved)
       } else {
         const weight = isSameDir ? 45 : isGenericFramework ? 10 : 30
@@ -779,7 +789,7 @@ export async function localizeFailures(options: {
   // A shared test suite can exercise several entry points without naming their internal helpers in the stack.
   // Follow one extra import hop for those entry points and reserve more slots under the same character cap.
   const sharedSuite = sharedTestImports.size > 1
-  const primaryImportRoots = new Set(tier1ImplPaths)
+  const primaryImportRoots = new Set([...tier1ImplPaths, ...[...primaryErrorFiles].slice(0, 8)])
   const importRoots = [...new Set([...primaryImportRoots, ...(sharedSuite ? sharedTestImports : [])])].slice(0, 12)
   for (const implAbs of importRoots) {
     if (signal?.aborted) break
@@ -977,7 +987,7 @@ export async function localizeFailures(options: {
   const inferredLimit = sharedSuite ? MAX_SHARED_TEST_IMPL_FILES : MAX_IMPL_FILES
   const fileLimit = Math.min(
     MAX_EXPLICIT_IMPL_FILES,
-    Math.max(inferredLimit, explicitCount) + Math.min(expandedCount, 4),
+    Math.max(inferredLimit, explicitCount, Math.min(primaryErrorFiles.size + (compilerErrorFiles.size > 0 ? 1 : 0), 10)) + Math.min(expandedCount, 4),
   )
   const selectedCandidates: Array<{
     readonly absPath: string

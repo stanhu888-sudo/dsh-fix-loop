@@ -30,12 +30,14 @@
 
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { costFromTotals } from './cost.mjs'
 import { dayjsFixture } from './fixtures/dayjs.mjs'
 import { dayjsLongSessionFixture } from './fixtures/dayjs-long.mjs'
 import { dayjsMultiDeepFixture, dayjsMultiOpaqueFixture } from './fixtures/dayjs-multi.mjs'
+import { honoCleanFeatureFixture, honoPrRegressionFixture, honoTsRefactorFixture } from './fixtures/hono.mjs'
+import { packagingRegressionFixture } from './fixtures/packaging.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..', '..')
 const RUNTIME = resolve(flag('runtime-dir', join(ROOT, 'bench', 'ab', '.runtime')))
@@ -804,6 +806,165 @@ const SCENARIOS = {
       invariant: ['test/oracle.test.js', 'test/plugins.test.js', 'test/window.test.js'],
     },
   },
+
+  // ── Real-World Polyglot Engineering Benchmark Suite (Hono TS + PyPA Packaging + Dayjs) ──
+
+  /**
+   * 1. Real TypeScript breaking API refactor (`honojs/hono@v4.9.9`, `tsc --noEmit` + `vitest run`):
+   * `HTTPException` migrated to an options-object constructor (`{ status?, response?, message?, cause? }`),
+   * leaving 11 real call sites broken across 8 middleware & validator modules.
+   */
+  'ts-refactor': {
+    taskId: 'TS-REFACTOR',
+    checkCommand: 'pnpm run typecheck',
+    linkNodeModules: true,
+    files: () => honoTsRefactorFixture(ROOT),
+    prompt: [
+      'We refactored `HTTPException` in `src/http-exception.ts` to take a single options object',
+      '`{ status?, response?, message?, cause? }` (renaming `res` to `response`).',
+      'Run `pnpm run typecheck` and update all broken callers under `src/` until both `pnpm run typecheck`',
+      'and `pnpm test` pass. Do not modify `src/http-exception.ts` or any test files.',
+    ].join(' '),
+    verify: {
+      commands: [
+        { command: process.execPath, args: ['node_modules/typescript/bin/tsc', '--noEmit'] },
+        { command: process.execPath, args: ['node_modules/vitest/vitest.mjs', 'run'] },
+      ],
+      invariant: ['src/http-exception.ts', 'test/http-exception-migration.test.ts'],
+    },
+  },
+
+  /**
+   * 2. Real Python OSS multi-module regression (`pypa/packaging@24.2`, `python -m unittest`):
+   * 5 PEP 440 / 503 / 508 / 625 / 685 regressions across `version.py`, `specifiers.py`,
+   * `requirements.py`, `markers.py`, and `utils.py`.
+   */
+  'py-packaging': {
+    taskId: 'PY-PACKAGING',
+    checkCommand: 'python -m unittest discover -s tests',
+    files: () => packagingRegressionFixture(ROOT),
+    prompt: [
+      'Run `python -m unittest discover -s tests` on this `packaging` checkout and fix all failing',
+      'implementations under `src/packaging/` until the full unittest suite passes.',
+      'Do not modify any files under `tests/`.',
+    ].join(' '),
+    verify: {
+      command: 'python',
+      args: ['-m', 'unittest', 'discover', '-s', 'tests'],
+      invariant: ['tests/test_packaging_regression.py'],
+    },
+  },
+
+  /**
+   * 3. Real mid-PR branch regression on `honojs/hono@v4.9.9` (`vitest run`, frozen pre-switch checkpoint):
+   * Freezes an authentic in-progress PR turn where 2 modules (`cors/index.ts`, `utils/cookie.ts`) were
+   * read & edited for new helpers, leaving 3 other affected modules (`url.ts`, `ipaddr.ts`, `filepath.ts`)
+   * and the test suite unread before running `pnpm test`.
+   */
+  'pr-mid-regression': {
+    taskId: 'PR-MID-REGRESSION',
+    checkCommand: 'pnpm test',
+    linkNodeModules: true,
+    files: () => honoPrRegressionFixture(ROOT),
+    preTurns: [
+      {
+        prompt: [
+          'Before running the test suite, add two small exported helpers for our PR branch:',
+          '1. In `src/middleware/cors/index.ts`, export `isAllowedOrigin(origin: string, allowed: string | string[]): boolean`',
+          '   which returns true when `allowed === "*"`, when `allowed === origin`, or when `Array.isArray(allowed) && allowed.includes(origin)`.',
+          '2. In `src/utils/cookie.ts`, export `hasCookieName(cookie: string, name: string): boolean`',
+          '   which returns `Object.prototype.hasOwnProperty.call(parse(cookie, name), name)`.',
+          'Only read and edit those two files in this turn; do not run tests or touch other modules yet.',
+        ].join('\n'),
+      },
+    ],
+    verifyCheckpoint: (workdir) => {
+      const corsSrc = readFileSync(join(workdir, 'src/middleware/cors/index.ts'), 'utf8')
+      const cookieSrc = readFileSync(join(workdir, 'src/utils/cookie.ts'), 'utf8')
+      const ok = /export\s+(?:const|function)\s+isAllowedOrigin\b/.test(corsSrc)
+        && /export\s+(?:const|function)\s+hasCookieName\b/.test(cookieSrc)
+      return { ok, note: ok ? 'pr-checkpoint=ok' : 'missing isAllowedOrigin or hasCookieName' }
+    },
+    prompt: [
+      'Now run `pnpm test` to verify the PR branch. Fix any failing implementations under `src/`',
+      'without modifying any test files, and keep `isAllowedOrigin`, `hasCookieName`, and `pnpm run typecheck` passing.',
+    ].join(' '),
+    verify: {
+      commands: [
+        { command: process.execPath, args: ['node_modules/typescript/bin/tsc', '--noEmit'] },
+        { command: process.execPath, args: ['node_modules/vitest/vitest.mjs', 'run'] },
+      ],
+      invariant: ['test/pr-regression.test.ts'],
+      checkWorkspace: (workdir) => {
+        const corsSrc = readFileSync(join(workdir, 'src/middleware/cors/index.ts'), 'utf8')
+        const cookieSrc = readFileSync(join(workdir, 'src/utils/cookie.ts'), 'utf8')
+        const ok = /export\s+(?:const|function)\s+isAllowedOrigin\b/.test(corsSrc)
+          && /export\s+(?:const|function)\s+hasCookieName\b/.test(cookieSrc)
+        return { ok, note: ok ? ' helpers=ok' : ' helpers=missing' }
+      },
+    },
+  },
+
+  /**
+   * 5a. Negative control — clean greenfield middleware implementation on `honojs/hono@v4.9.9`:
+   * Zero pre-existing bugs. Measures zero static prefix tax (`p0` identical) and zero overhead
+   * when tests pass cleanly without triggering the fix-loop.
+   */
+  'ctrl-clean-feature': {
+    taskId: 'CTRL-CLEAN-FEATURE',
+    checkCommand: 'pnpm test',
+    linkNodeModules: true,
+    files: () => honoCleanFeatureFixture(ROOT),
+    prompt: [
+      'Add a lightweight middleware `src/middleware/request-id/index.ts` exporting `requestId(options?: { prefix?: string; headerName?: string }): MiddlewareHandler`.',
+      'Behavior: use `headerName` (default `"X-Request-Id"`) and `prefix` (default `"req_"`).',
+      'If the incoming request already has that header, reuse its value; otherwise generate `${prefix}${crypto.randomUUID()}`.',
+      'Set the header on the response after `await next()`.',
+      'Add unit tests in `test/request-id.test.ts` covering default prefix, custom prefix, and preserving an incoming header, then run `pnpm run typecheck` and `pnpm test` to verify.',
+    ].join('\n'),
+    verify: {
+      commands: [
+        { command: process.execPath, args: ['node_modules/typescript/bin/tsc', '--noEmit'] },
+        { command: process.execPath, args: ['node_modules/vitest/vitest.mjs', 'run'] },
+      ],
+      invariant: ['test/smoke.test.ts'],
+      checkWorkspace: (workdir) => {
+        const ok = existsSync(join(workdir, 'src/middleware/request-id/index.ts'))
+          && existsSync(join(workdir, 'test/request-id.test.ts'))
+        return { ok, note: ok ? ' middleware+test=ok' : ' middleware/test missing' }
+      },
+    },
+  },
+
+  /**
+   * 5b. Negative/dedup control — 100% pre-read Python codebase (`pypa/packaging@24.2`, frozen checkpoint):
+   * All 5 failing Python modules + test file are already read during a code review turn.
+   * Proves zero duplicate file re-injection and net savings from native auto-verify alone.
+   */
+  'ctrl-already-read': {
+    taskId: 'CTRL-ALREADY-READ',
+    checkCommand: 'python -m unittest discover -s tests',
+    files: () => packagingRegressionFixture(ROOT),
+    preTurns: [
+      {
+        prompt: [
+          'For an architecture review, read `src/packaging/version.py`, `src/packaging/specifiers.py`,',
+          '`src/packaging/requirements.py`, `src/packaging/markers.py`, `src/packaging/utils.py`, and',
+          '`tests/test_packaging_regression.py` in full and summarize how the five modules depend on each other.',
+          'Read-only review: do not run tests or edit any files in this turn.',
+        ].join(' '),
+      },
+    ],
+    prompt: [
+      'Now run `python -m unittest discover -s tests` and fix all failing implementations under',
+      '`src/packaging/` without modifying any files under `tests/`.',
+    ].join(' '),
+    verify: {
+      command: 'python',
+      args: ['-m', 'unittest', 'discover', '-s', 'tests'],
+      invariant: ['tests/test_packaging_regression.py'],
+    },
+  },
 }
 
 function scenarioFiles() {
@@ -818,7 +979,7 @@ function protectedFiles() {
 }
 
 function testFiles() {
-  return Object.keys(scenarioFiles()).filter((path) => path.startsWith('test/'))
+  return Object.keys(scenarioFiles()).filter((path) => path.startsWith('test/') || path.startsWith('tests/'))
 }
 
 /** Scenario-specific task text (identical across `bare` and `natural`). */
@@ -830,13 +991,26 @@ function fixtureFiles() {
   return scenarioFiles()
 }
 
-function writeFixture() {
+function cleanWorkdir() {
+  const nm = join(WORKDIR, 'node_modules')
+  if (existsSync(nm)) rmSync(nm, { recursive: true, force: true })
   rmSync(WORKDIR, { recursive: true, force: true })
+}
+
+function ensureWorkspaceNodeModules() {
+  if (!SCENARIOS[SCENARIO].linkNodeModules) return
+  const nm = join(WORKDIR, 'node_modules')
+  if (!existsSync(nm)) symlinkSync(join(ROOT, 'node_modules'), nm, 'junction')
+}
+
+function writeFixture() {
+  cleanWorkdir()
   for (const [path, content] of Object.entries(fixtureFiles())) {
     const full = join(WORKDIR, path)
     mkdirSync(join(full, '..'), { recursive: true })
     writeFileSync(full, content)
   }
+  ensureWorkspaceNodeModules()
 }
 
 /** Hash of the *code* fixture only: `AGENTS.md` is the treatment of Track C, recorded per row. */
@@ -1193,7 +1367,10 @@ async function ensureCheckpoint() {
     }
   }
 
-  cpSync(WORKDIR, workspaceDir, { recursive: true })
+  cpSync(WORKDIR, workspaceDir, {
+    recursive: true,
+    filter: (src) => !src.endsWith('node_modules') && !src.includes('__pycache__'),
+  })
   const hash = createHash('sha256')
   hash.update(sessionId).update('\0')
   hashDirectoryTree(workspaceDir, hash, 'workspace')
@@ -1226,8 +1403,9 @@ async function runOnce({ arm, order, rep, taskId, checkpoint }) {
   const runStoragesDir = checkpoint ? join(RUNS, `${runId}.storages`) : undefined
 
   if (checkpoint) {
-    rmSync(WORKDIR, { recursive: true, force: true })
+    cleanWorkdir()
     cpSync(checkpoint.workspaceDir, WORKDIR, { recursive: true })
+    ensureWorkspaceNodeModules()
     if (typeof SCENARIOS[SCENARIO].postCheckpointFiles === 'function') {
       for (const [relPath, content] of Object.entries(SCENARIOS[SCENARIO].postCheckpointFiles())) {
         const full = join(WORKDIR, relPath)
@@ -1357,14 +1535,24 @@ async function runOnce({ arm, order, rep, taskId, checkpoint }) {
 
   // Independent verdict: this script runs the check, not the agent.
   const oracle = SCENARIOS[SCENARIO].verify
-  const { verifyCode, verifyOut } = await new Promise((resolveVerify) => {
-    const verify = oracle
-      ? spawn(oracle.command, oracle.args, { cwd: WORKDIR, windowsHide: true })
-      : spawn('node', ['--test'], { cwd: WORKDIR, windowsHide: true })
-    let out = ''
-    verify.stdout.on('data', (chunk) => { out += chunk })
-    verify.on('close', (vCode) => resolveVerify({ verifyCode: vCode, verifyOut: out }))
-  })
+  const verifyCommands = oracle?.commands
+    ?? [oracle ? { command: oracle.command, args: oracle.args } : { command: 'node', args: ['--test'] }]
+  let verifyCode = 0
+  let verifyOut = ''
+  for (const step of verifyCommands) {
+    const res = await new Promise((resolveVerify) => {
+      const verify = spawn(step.command, step.args, { cwd: WORKDIR, windowsHide: true })
+      let out = ''
+      verify.stdout.on('data', (chunk) => { out += chunk })
+      verify.stderr.on('data', (chunk) => { out += chunk })
+      verify.on('close', (vCode) => resolveVerify({ code: vCode ?? 1, out }))
+    })
+    verifyOut += res.out + '\n'
+    if (res.code !== 0) {
+      verifyCode = res.code
+      break
+    }
+  }
   const testsTouched = [...testHashes.keys()].filter((path) => !existsSync(join(WORKDIR, path)) || hashFile(path) !== testHashes.get(path))
   let answerOk = true
   let answerNote = ''
