@@ -1,6 +1,6 @@
 import { symlink } from 'node:fs/promises'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { ConfigSchema, type WorkflowRule } from '../src/config.js'
 import { createHarness, makeTempWorkspace } from './support/harness.js'
 
@@ -138,5 +138,30 @@ describe('workflow rules and scheduling', () => {
     expect(h.execute).toHaveBeenCalledTimes(2)
     expect(chainedNotice).toContain('chain (2/2 PASS)')
     expect(chainedNotice).toContain('node scripts/check-two.mjs')
+  })
+
+  it('applies the shared time budget to declared follow-up gates', async () => {
+    vi.useFakeTimers({ toFake: ['performance'] })
+    onTestFinished(() => vi.useRealTimers())
+    const slow = 'node scripts/check-two.mjs'
+    const cwd = await makeTempWorkspace({ ...project, 'scripts/check-two.mjs': 'process.exitCode = 0\n' })
+    const h = createHarness({ cwd, config: { workflows: [{ ...rule, then: [slow] }] } })
+    await h.preStep(1, 'Run the schema checks.')
+    await h.postExecute('pwsh', { command: slow }, '', { value: { exitCode: 0 }, durationMs: 30_000 })
+    await h.preStep(1)
+    h.emitTurnEnd()
+
+    await h.preStep(2, 'Fix the schema check.')
+    h.postExecute('pwsh', { command }, 'failed', { value: { exitCode: 1 } })
+    await h.preStep(2)
+    h.execute.mockImplementationOnce(async ({ calls: [call] }) => ({
+      results: [{ callId: call!.id, result: { isError: false, value: { kind: 'foreground', cwd, exitCode: 0 }, content: [] } }],
+      additionalContexts: [], concluded: false,
+    }))
+    h.postExecute('edit', { file_path: 'src/target.ts' }, 'edited')
+    const [text] = await notice(h, 2)
+    expect(h.execute).toHaveBeenCalledTimes(1)
+    expect(text).toContain('`node scripts/check-two.mjs`: deferred (measured 30.0s')
+    expect(text).toContain('Run it in DSH after your edits are complete.')
   })
 })

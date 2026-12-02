@@ -33,6 +33,8 @@ export interface ShellObservation {
   readonly clipped: boolean
   readonly truncated: boolean
   readonly foreground: boolean
+  readonly durationMs?: number
+  readonly timedOut?: true
   readonly issue?: string
 }
 
@@ -64,9 +66,11 @@ export function shellWords(command: string): string[] | undefined {
   return words.length ? words : undefined
 }
 
+const ENV_ASSIGNMENT = /^[a-z_]\w*=[^\s]+$/i
+
 function commandShape(words: readonly string[]) {
   let offset = 0
-  while (/^[a-z_]\w*=[^\s]+$/i.test(words[offset] ?? '')) offset++
+  while (ENV_ASSIGNMENT.test(words[offset] ?? '')) offset++
   let executable = (words[offset] ?? '').toLowerCase().replace(/\.(?:cmd|exe)$/, '')
   let args = words.slice(offset + 1)
   let directory: string | undefined
@@ -160,10 +164,11 @@ export function isVerificationCommand(rawCommand: string, custom = false): boole
 export function canonicalCheckKey(words: readonly string[]): string {
   const { executable, args, directory, packageManager } = commandShape(words)
   if (packageManager) {
+    const env = words.slice(0, words.findIndex((word) => !ENV_ASSIGNMENT.test(word)))
     const normalized = args[0]?.toLowerCase() === 'run' && args.length >= 2 ? args.slice(1) : args
-    return [executable, directory ?? '', ...normalized].join('\0')
+    return [...env, executable, directory ?? '', ...normalized].join('\0')
   }
-  return [executable, directory ?? '', ...args].join('\0')
+  return words.join('\0')
 }
 
 export function isFastStaticCheck(words: readonly string[]): boolean {
@@ -196,6 +201,20 @@ export function isSubsetCheckCommand(sub: readonly string[], sup: readonly strin
 
 const PROMPT_NEGATION = /(?:\b(?:do not|don't|never|without|skip|avoid|except|no)\b|不要|不用|别跑|不要跑|禁止|无需|不要运行)/i
 
+/** Respect requests that expressly narrow which checks should run. */
+export function restrictsInferredChecks(prompt: string): boolean {
+  if (/\b(?:do not|don't|never|without|only)\s+(?:run(?:ning)?|test|check|lint|verify|type[- ]?check|build)\b/i.test(prompt)
+    || /\b(?:skip|only)\s+(?:the\s+)?(?:tests?|checks?|lint(?:ing)?|type[- ]?check(?:ing)?|build)\b|\b(?:tests?|checks?|lint|type[- ]?check|build)\s+only\b/i.test(prompt)
+    || /(?:只|仅)(?:跑|执行|运行|验证)|(?:别|不用|不要|无需|不必|禁止)(?:再)?(?:跑|执行|运行|测试|检查)|跳过(?:测试|检查|构建|验证|类型检查)/.test(prompt)) {
+    return true
+  }
+  const tickRestriction = /(?:\b(?:skip|only)\s+(?:the\s+)?|跳过\s*)`([^`\r\n]{2,200})`/gi
+  for (let match = tickRestriction.exec(prompt); match; match = tickRestriction.exec(prompt)) {
+    if (extractCleanVerificationCommand(match[1] ?? '')) return true
+  }
+  return false
+}
+
 /** Extract clean, non-negated verification commands explicitly named in backticks in the user prompt. */
 export function extractPromptVerificationCommands(prompt: string): string[] {
   const found: string[] = []
@@ -223,10 +242,14 @@ export function isShellTool(name: string): boolean {
   return NATIVE_SHELL_TOOLS.has(name)
 }
 
-export function sameShellTarget(a: ShellTarget, b: ShellTarget): boolean {
-  return a.tool === b.tool && a.command === b.command && pathKey(a.cwd) === pathKey(b.cwd)
+export function sameShellContext(a: ShellTarget, b: ShellTarget): boolean {
+  return a.tool === b.tool && pathKey(a.cwd) === pathKey(b.cwd)
     && a.sandboxMode === b.sandboxMode && a.sandboxEnforcement === b.sandboxEnforcement
     && isDeepStrictEqual(a.options, b.options)
+}
+
+export function sameShellTarget(a: ShellTarget, b: ShellTarget): boolean {
+  return a.command === b.command && sameShellContext(a, b)
 }
 
 export function observeShell(
@@ -274,11 +297,12 @@ export function observeShell(
     clipped: clean.clipped,
     truncated: Boolean(stdout?.truncated || stderr?.truncated || OUTPUT_TRUNCATED_RE.test(text)),
     foreground,
+    ...(value?.timedOut === true ? { timedOut: true } : {}),
     issue,
   }
 }
 
-export function verificationOutcome(shell: ShellObservation, durationMs = 0, custom = false): ObservedVerification | undefined {
+export function verificationOutcome(shell: ShellObservation, durationMs = shell.durationMs ?? 0, custom = false): ObservedVerification | undefined {
   if (shell.issue || !verificationWords(shell.words, custom)) return undefined
   const { executable, args } = commandShape(shell.words)
   const planWithChanges = executable === 'terraform' && args[0] === 'plan' && args.includes('-detailed-exitcode')
@@ -317,7 +341,10 @@ export function localCheckScript(words: readonly string[]): string | undefined {
 
 export type VerificationReplay = {
   readonly contexts: readonly UserMessage[]
-} & ({ readonly check: CheckCommandResult; readonly issue?: never } | { readonly check?: never; readonly issue: string })
+} & (
+  | { readonly check: CheckCommandResult; readonly issue?: never; readonly timedOut?: never; readonly deferred?: never }
+  | { readonly check?: never; readonly issue: string; readonly timedOut?: true; readonly deferred?: true }
+)
 
 export async function replayVerification(
   tools: ToolsService,
@@ -336,8 +363,9 @@ export async function replayVerification(
     timeoutMs,
     description: 'Re-run the active verification check',
   }
+  const deadline = AbortSignal.timeout(timeoutMs)
+  const timedOut = { issue: 'the automatic verification timed out', timedOut: true } as const
   try {
-    const deadline = AbortSignal.timeout(timeoutMs)
     const batch = await tools.execute({
       agent,
       signal: AbortSignal.any([signal, deadline]),
@@ -345,14 +373,15 @@ export async function replayVerification(
     })
     const result = batch.results.find((entry) => entry.callId === callId)?.result
     const contexts = batch.additionalContexts
-    if (deadline.aborted) return { contexts, issue: 'the automatic verification timed out' }
+    if (deadline.aborted) return { contexts, ...timedOut }
 
     const shell = result && observeShell({ name: target.tool, arguments: args }, result, target.cwd)
+    if (shell?.timedOut) return { contexts, ...timedOut }
     if (shell?.issue) return { contexts, issue: shell.issue }
     const observed = shell && verificationOutcome(shell, Math.round(performance.now() - started), custom)
     if (shell?.foreground && observed && sameShellTarget(target, shell.target)) return { contexts, check: observed.check }
     return { contexts, issue: 'DSH did not confirm a completed result in the original working directory and sandbox mode' }
   } catch {
-    return { contexts: [], issue: 'the DSH tool executor could not run the check' }
+    return deadline.aborted ? { contexts: [], ...timedOut } : { contexts: [], issue: 'the DSH tool executor could not run the check' }
   }
 }

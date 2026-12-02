@@ -4,7 +4,7 @@ import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ResolvedFixLoopConfig } from '../config.js'
 import {
   canonicalCheckKey, commandDirectory, extractPromptVerificationCommands, isFastStaticCheck,
-  isSubsetCheckCommand, localCheckScript, requiredPackageScript, sameShellTarget, shellWords,
+  isSubsetCheckCommand, localCheckScript, requiredPackageScript, restrictsInferredChecks, sameShellContext, shellWords,
   verificationOutcome,
 } from '../dsh/shell-command.js'
 import { resolveScopedPath } from '../graphs/scoped-files.js'
@@ -17,7 +17,7 @@ import { cleanBuildLog } from '../graphs/triage/cleaner.js'
 import { parseAndClusterErrors } from '../graphs/triage/parsers.js'
 import { renderSourceFile, unseenFiles } from '../runtime/context.js'
 import {
-  afterAllEdits, EXIT_WORKFLOW, KEEP_WORKFLOW, registerWorkflows,
+  afterAllEdits, EXIT_WORKFLOW, KEEP_WORKFLOW, registerWorkflows, sameGate,
   type InSessionWorkflow, type ShellCall, type StepContext, type WorkflowOutcome, type WorkflowRun,
 } from '../runtime/index.js'
 
@@ -25,6 +25,7 @@ const ID = 'verify-loop'
 const MAX_COMPANIONS = 3
 
 type PassedGate = { readonly command: string; readonly check: CheckCommandResult }
+type DeferredGate = { readonly command: string; readonly reason: string }
 
 /** Line-located static diagnostics (lint/type) already pinpoint exact file:line — never dump full files. */
 function hasOnlyLocatedStaticDiagnostics(check: CheckCommandResult): boolean {
@@ -67,16 +68,23 @@ async function readPackageScripts(dir: string, step: StepContext): Promise<Recor
   }
 }
 
+function observedCompanions(base: ShellCall, step: StepContext) {
+  if (restrictsInferredChecks(step.prompt)) return []
+  return [...step.turnChecks, ...step.sessionChecks].filter((gate) =>
+    sameShellContext(base.target, gate.target))
+}
+
 async function resolveCompanionCommands(
   base: ShellCall,
   activeCommand: string,
   step: StepContext,
+  activePassed: boolean,
 ): Promise<string[]> {
-  const { cwd, tool, options, sandboxMode, sandboxEnforcement } = base.target
+  const { cwd } = base.target
   const activeWords = shellWords(activeCommand) ?? base.words
   const activeKey = canonicalCheckKey(activeWords)
   const seen = new Set<string>([activeKey])
-  const candidates: Array<{ command: string; words: readonly string[] }> = []
+  const candidates: Array<{ command: string; words: readonly string[]; deferred: boolean }> = []
 
   const scriptCache = new Map<string, Record<string, string>>()
   const getScripts = async (dir: string) => {
@@ -88,56 +96,52 @@ async function resolveCompanionCommands(
     return scripts
   }
 
-  const tryAdd = async (command: string, verifyWorkspace: boolean): Promise<void> => {
+  const tryAdd = async (command: string): Promise<void> => {
     if (candidates.length >= MAX_COMPANIONS) return
     const words = shellWords(command)
     if (!words) return
     const key = canonicalCheckKey(words)
-    if (seen.has(key) || step.hasPassedAfterEdits(command, cwd)) return
+    if (seen.has(key) || step.hasPassedAfterEdits(command, cwd, base.target)) return
     // Never chain a narrower subset (e.g. single test file) after its full suite already ran.
-    if (isSubsetCheckCommand(words, activeWords)) return
+    if (activePassed && isSubsetCheckCommand(words, activeWords)) return
     const cmdDir = commandDirectory(words, cwd)
     if (!resolveScopedPath(step.files.root, cmdDir) || !await step.files.directory(cmdDir)) return
-    if (verifyWorkspace) {
-      const reqScript = requiredPackageScript(words)
-      if (reqScript) {
-        const scripts = await getScripts(cmdDir)
-        if (!scripts[reqScript]) return
-      }
-      const localScript = localCheckScript(words)
-      if (localScript && !await step.files.file(resolve(cmdDir, localScript))) return
+    const reqScript = requiredPackageScript(words)
+    if (reqScript) {
+      const scripts = await getScripts(cmdDir)
+      if (!scripts[reqScript]) return
     }
+    const localScript = localCheckScript(words)
+    if (localScript && !await step.files.file(resolve(cmdDir, localScript))) return
     seen.add(key)
-    candidates.push({ command, words })
+    candidates.push({ command, words, deferred: Boolean(step.replayDeferral(base.target, command)) })
   }
 
-  // 1. Other verification commands already executed in this turn under the exact same shell target shape.
-  for (const prev of step.turnChecks) {
-    if (prev.target.tool !== tool || prev.target.cwd !== cwd
-      || prev.target.sandboxMode !== sandboxMode || prev.target.sandboxEnforcement !== sandboxEnforcement
-      || JSON.stringify(prev.target.options) !== JSON.stringify(options)) continue
-    await tryAdd(prev.target.command, true)
-  }
-
-  // 2. Non-negated verification commands explicitly named in backticks in the current user prompt.
   for (const cmd of extractPromptVerificationCommands(step.prompt)) {
-    await tryAdd(cmd, true)
+    await tryAdd(cmd)
+  }
+  const observed = observedCompanions(base, step).map(({ target }) => ({
+    command: target.command, deferred: Boolean(step.replayDeferral(base.target, target.command)),
+  }))
+  observed.sort((a, b) => Number(a.deferred) - Number(b.deferred))
+  for (const { command } of observed) {
+    if (candidates.length === MAX_COMPANIONS) break
+    await tryAdd(command)
   }
 
-  // Drop narrower subset companions when their full superset is also in the chain.
+  // A deferred full suite cannot substitute for a runnable focused check.
   const filtered = candidates.filter((entry) =>
-    !candidates.some((other) => other !== entry && isSubsetCheckCommand(entry.words, other.words)))
+    !candidates.some((other) => (!other.deferred || entry.deferred) && isSubsetCheckCommand(entry.words, other.words)))
 
-  // Run fast static checks (typecheck/lint/build) ahead of slower test suites.
-  filtered.sort((a, b) => Number(isFastStaticCheck(b.words)) - Number(isFastStaticCheck(a.words)))
-  return filtered.slice(0, MAX_COMPANIONS).map((entry) => entry.command)
+  filtered.sort((a, b) => Number(a.deferred) - Number(b.deferred)
+    || Number(isFastStaticCheck(b.words)) - Number(isFastStaticCheck(a.words)))
+  return filtered.map((entry) => entry.command)
 }
 
 function verifyRun(
   initial: ShellCall,
   first: CheckCommandResult,
   needsFreshRun: boolean,
-  followThroughOnly = false,
 ): WorkflowRun {
   const { cwd, tool } = initial.target
   let activeCommand = initial.target.command
@@ -148,8 +152,6 @@ function verifyRun(
   let discoveredTargets: readonly string[] = []
   let referenceFiles: readonly string[] = []
   let expandedContextFiles: readonly string[] = []
-
-  const activeTarget = () => ({ ...initial.target, command: activeCommand })
 
   const switchActive = (command: string, check: CheckCommandResult) => {
     activeCommand = command
@@ -166,17 +168,19 @@ function verifyRun(
     allowEditTests: false, signal,
   })
 
-  const matching = (step: StepContext, fresh: boolean) => step.shells.findLast((shell) =>
-    sameShellTarget(activeTarget(), shell.target) && (!fresh || afterAllEdits(shell, step.edits))
-    && (shell.issue || verificationOutcome(shell)))
+  const matching = (step: StepContext, fresh: boolean) => {
+    const gate = { target: { ...initial.target, command: activeCommand }, words: shellWords(activeCommand) ?? initial.words }
+    return step.shells.findLast((shell) => sameGate(gate, shell)
+      && (!fresh || afterAllEdits(shell, step.edits)) && (shell.issue || verificationOutcome(shell)))
+  }
 
   const replayActive = (step: StepContext) =>
     activeCommand === initial.target.command
       ? step.replay(initial)
       : step.replayCommand(initial, activeCommand)
 
-  const formatPass = (gates: readonly PassedGate[], contexts: readonly UserMessage[]): WorkflowOutcome => {
-    if (gates.length === 1) {
+  const formatPass = (gates: readonly PassedGate[], contexts: readonly UserMessage[], pending = 0): WorkflowOutcome => {
+    if (gates.length === 1 && !pending) {
       const { command, check } = gates[0]!
       const lines = [
         `Auto-verified \`${command}\`: PASS (exit=${check.exitCode}, ${(check.durationMs / 1000).toFixed(1)}s) via \`${tool}\` in \`${cwd}\`.`,
@@ -185,13 +189,15 @@ function verifyRun(
       lines.push(`Verification is final for the current workspace files—do not re-run \`${command}\` unless you make further edits.`)
       return { exit: true, contexts, notice: { summary: 'Auto-verification passed', text: lines.join('\n') } }
     }
-    const lines = [`Auto-verified verification chain (${gates.length}/${gates.length} PASS) via \`${tool}\` in \`${cwd}\`:`]
+    const lines = [`Auto-verified verification chain (${gates.length}/${gates.length + pending} PASS) via \`${tool}\` in \`${cwd}\`:`]
     for (const { command, check } of gates) {
       lines.push(`- \`${command}\`: PASS (exit=${check.exitCode}, ${(check.durationMs / 1000).toFixed(1)}s)`)
       for (const line of check.summaryLines.slice(0, 2)) lines.push('    ' + line)
     }
     const list = gates.map((g) => `\`${g.command}\``).join(', ')
-    lines.push(`Verification is final for the current workspace files—do not re-run ${list} unless you make further edits.`)
+    lines.push(pending
+      ? `The PASS results cover the current workspace files. Re-run ${list} only after further edits.`
+      : `Verification is final for the current workspace files—do not re-run ${list} unless you make further edits.`)
     return { exit: true, contexts, notice: { summary: 'Auto-verification passed', text: lines.join('\n') } }
   }
 
@@ -207,6 +213,17 @@ function verifyRun(
         text: `${prefix}Automatic verification of \`${command}\` via \`${tool}\` is incomplete (${issue}). Confirm the check result in DSH before reporting success.`,
       },
     }
+  }
+
+  function withDeferrals(outcome: WorkflowOutcome, deferred: readonly DeferredGate[]): WorkflowOutcome {
+    if (!deferred.length) return outcome
+    const pending = deferred.map(({ command, reason }) => `- \`${command}\`: ${reason}.`)
+    const text = [
+      ...(outcome.notice ? [outcome.notice.text, ''] : []),
+      'Deferred verification checks:', ...pending,
+      'After your edits are complete, run these checks in DSH before reporting verification complete.',
+    ].join('\n')
+    return { ...outcome, notice: { summary: 'Verification checks deferred', text } }
   }
 
   async function environmentFailure(check: CheckCommandResult, step: StepContext, contexts: readonly UserMessage[]) {
@@ -253,13 +270,14 @@ function verifyRun(
       lines.push(`Auto-verified \`${activeCommand}\`: FAIL (${score}, exit=${check.exitCode ?? 'unknown'}, ${(check.durationMs / 1000).toFixed(1)}s).`)
     } else if (priorPassed.length) {
       const ready = impls.length && observedCount === impls.length ? ' (fs/observed synced; you can call `edit` directly in parallel)' : ''
-      lines.push(`Auto-verified companion gate \`${activeCommand}\`: FAIL (failures=${check.failureScore}, exit=${check.exitCode ?? 'unknown'}, ${(check.durationMs / 1000).toFixed(1)}s)${ready}. Verification will run automatically after your edits.`)
+      lines.push(`Auto-verified companion gate \`${activeCommand}\`: FAIL (failures=${check.failureScore}, exit=${check.exitCode ?? 'unknown'}, ${(check.durationMs / 1000).toFixed(1)}s)${ready}.`)
     } else if (impls.length) {
-      const ready = observedCount === impls.length ? 'you can call `edit` directly in parallel without re-reading, and ' : ''
-      lines.push(`Pre-loaded implicated files for failing check \`${activeCommand}\` (fs/observed synced: ${observedCount}/${impls.length}; ${ready}verification will run automatically after your edits).`)
+      const ready = observedCount === impls.length ? ' You can call `edit` directly in parallel without re-reading.' : ''
+      lines.push(`Pre-loaded implicated files for failing check \`${activeCommand}\` (fs/observed synced: ${observedCount}/${impls.length}).${ready}`)
     } else {
-      lines.push(`Additional failing check context for \`${activeCommand}\`. Verification will run automatically after your edits.`)
+      lines.push(`Additional failing check context for \`${activeCommand}\`.`)
     }
+    lines.push('Automatic verification after edits is subject to the time budget.')
 
     if (assertions.length) {
       const findingTitle = check.outputTruncated ? '## Failing Assertions (from clean run)' : '## Failing Assertions (from clean full run)'
@@ -319,19 +337,26 @@ function verifyRun(
     step: StepContext,
     initialPassed: readonly PassedGate[],
     initialContexts: readonly UserMessage[],
+    initialDeferred: readonly DeferredGate[] = [],
+    takeCycle = false,
   ): Promise<WorkflowOutcome> {
     const passed: PassedGate[] = [...initialPassed]
     const contexts: UserMessage[] = [...initialContexts]
-    const companions = await resolveCompanionCommands(initial, activeCommand, step)
-    if (!companions.length) {
-      return passed.length ? formatPass(passed, contexts) : EXIT_WORKFLOW
-    }
+    const deferred = [...initialDeferred]
+    const companions = await resolveCompanionCommands(initial, activeCommand, step, !initialDeferred.length)
+    if (companions.length && takeCycle && !step.takeCycle(ID)) return EXIT_WORKFLOW
 
     for (const cmd of companions) {
       if (step.signal.aborted) break
       const run = await step.replayCommand(initial, cmd)
       contexts.push(...run.contexts)
-      if (!run.check) return incomplete(cmd, run.issue, contexts, passed)
+      if (!run.check) {
+        if (run.deferred) {
+          deferred.push({ command: cmd, reason: run.issue })
+          continue
+        }
+        return withDeferrals(incomplete(cmd, run.issue, contexts, passed), deferred)
+      }
       const check = run.check
       if (check.passed) {
         passed.push({ command: cmd, check })
@@ -340,9 +365,9 @@ function verifyRun(
       // Companion gate failed: fail-fast and hand off this loop to the failing companion gate.
       switchActive(cmd, check)
       const environment = await environmentFailure(check, step, contexts)
-      if (environment) return environment
+      if (environment) return withDeferrals(environment, deferred)
       if (hasOnlyLocatedStaticDiagnostics(check)) {
-        return compactStaticFailure(cmd, check, contexts, undefined, passed)
+        return withDeferrals(compactStaticFailure(cmd, check, contexts, undefined, passed), deferred)
       }
       let localized = await localize(check, step.signal)
       if (!discoveredOnce && !step.signal.aborted) {
@@ -360,20 +385,13 @@ function verifyRun(
           }
         }
       }
-      return report(step, initial, check, localized, contexts, false, undefined, passed)
+      return withDeferrals(await report(step, initial, check, localized, contexts, false, undefined, passed), deferred)
     }
-    return passed.length ? formatPass(passed, contexts) : EXIT_WORKFLOW
+    const outcome = passed.length ? formatPass(passed, contexts, deferred.length) : { exit: true, contexts }
+    return withDeferrals(outcome, deferred)
   }
 
   async function collect(step: StepContext): Promise<WorkflowOutcome> {
-    if (followThroughOnly && pending) {
-      pending = false
-      if (!await step.inScope(initial)) return EXIT_WORKFLOW
-      const companions = await resolveCompanionCommands(initial, activeCommand, step)
-      if (!companions.length || !step.takeCycle(ID)) return EXIT_WORKFLOW
-      return chainCompanions(step, [], [])
-    }
-
     const call = pending ? initial : matching(step, false)
     const observed = pending ? { check: first, needsFreshRun } : call && verificationOutcome(call)
     pending = false
@@ -382,10 +400,7 @@ function verifyRun(
     if (!observed) return KEEP_WORKFLOW
     if (observed.check.passed) {
       if (!await step.inScope(call)) return EXIT_WORKFLOW
-      const companions = await resolveCompanionCommands(initial, activeCommand, step)
-      if (!companions.length) return EXIT_WORKFLOW
-      if (!step.takeCycle(ID)) return EXIT_WORKFLOW
-      return chainCompanions(step, [], [])
+      return chainCompanions(step, [], [], [], true)
     }
     if (!await step.inScope(call)) return EXIT_WORKFLOW
 
@@ -394,7 +409,13 @@ function verifyRun(
     const fresh = observed.needsFreshRun || !afterAllEdits(call, step.edits)
     if (fresh) {
       const result = await replayActive(step)
-      if (!result.check) return incomplete(activeCommand, result.issue, result.contexts)
+      if (!result.check) {
+        if (result.deferred) {
+          if (step.edited) return chainCompanions(step, [], result.contexts, [{ command: activeCommand, reason: result.issue }])
+          return withDeferrals({ exit: false, contexts: result.contexts }, [{ command: activeCommand, reason: result.issue }])
+        }
+        return incomplete(activeCommand, result.issue, result.contexts)
+      }
       check = result.check
       contexts = result.contexts
       if (check.passed) return chainCompanions(step, [{ command: activeCommand, check }], contexts)
@@ -437,7 +458,10 @@ function verifyRun(
       if (interrupted?.issue) return incomplete(activeCommand, interrupted.issue)
       if (!step.takeCycle(ID)) return EXIT_WORKFLOW
       const run = await replayActive(step)
-      if (!run.check) return incomplete(activeCommand, run.issue, run.contexts)
+      if (!run.check) {
+        if (run.deferred) return chainCompanions(step, [], run.contexts, [{ command: activeCommand, reason: run.issue }])
+        return incomplete(activeCommand, run.issue, run.contexts)
+      }
       const check = run.check
       if (check.passed) return chainCompanions(step, [{ command: activeCommand, check }], run.contexts)
       const environment = await environmentFailure(check, step, run.contexts)
@@ -476,7 +500,7 @@ export const verifyLoop: InSessionWorkflow = {
     for (const call of step.shells) {
       const observed = verificationOutcome(call)
       if (!observed) continue
-      const latest = step.shells.findLast((candidate) => sameShellTarget(call.target, candidate.target)
+      const latest = step.shells.findLast((candidate) => sameGate(call, candidate)
         && afterAllEdits(candidate, step.edits) && (candidate.issue || verificationOutcome(candidate)))
       const current = latest && verificationOutcome(latest)
       if (latest?.issue) continue
@@ -498,12 +522,13 @@ export const verifyLoop: InSessionWorkflow = {
       // If multiple checks failed in one batch, prioritize fast static checks (typecheck/lint) ahead of tests.
       failed.sort((a, b) => Number(isFastStaticCheck(b.call.words)) - Number(isFastStaticCheck(a.call.words)))
       const primary = failed[0]!
-      return verifyRun(primary.call, primary.check, primary.needsFreshRun, false)
+      return verifyRun(primary.call, primary.check, primary.needsFreshRun)
     }
     // Clean post-edit pass: if edits already occurred in this turn and companion gates remain unverified,
     // follow through immediately in the inter-step pause (zero trigger when no companion exists).
-    if (passedAfterEdits && (extractPromptVerificationCommands(step.prompt).length > 0 || step.turnChecks.length > 1)) {
-      return verifyRun(passedAfterEdits.call, passedAfterEdits.check, false, true)
+    if (passedAfterEdits && (extractPromptVerificationCommands(step.prompt).length > 0
+      || observedCompanions(passedAfterEdits.call, step).some((gate) => !sameGate(passedAfterEdits!.call, gate)))) {
+      return verifyRun(passedAfterEdits.call, passedAfterEdits.check, false)
     }
     return undefined
   },

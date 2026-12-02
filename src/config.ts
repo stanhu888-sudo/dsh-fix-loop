@@ -15,11 +15,13 @@ export interface WorkflowRule {
 export interface FixLoopPluginConfig {
   enabled?: boolean
   checkTimeoutMs?: number
+  autoVerifyBudgetMs?: number
   maxAutoVerifyCycles?: number
 }
 
 /** Compatibility shape for the verify-only registration API. */
-export type ResolvedFixLoopConfig = Readonly<Required<FixLoopPluginConfig>>
+export type ResolvedFixLoopConfig = Readonly<Required<Omit<FixLoopPluginConfig, 'autoVerifyBudgetMs'>>
+  & Pick<FixLoopPluginConfig, 'autoVerifyBudgetMs'>>
 
 export interface InterstepPluginConfig extends FixLoopPluginConfig {
   allowWorkspaceReplay?: boolean
@@ -32,13 +34,14 @@ export interface ResolvedWorkflowRule extends WorkflowRule {
   readonly maxCycles: number
 }
 
-export interface ResolvedInterstepConfig extends ResolvedFixLoopConfig {
+export interface ResolvedInterstepConfig extends Required<ResolvedFixLoopConfig> {
   readonly allowWorkspaceReplay: boolean
   readonly workflows: readonly ResolvedWorkflowRule[]
 }
 
 const MAX_RULES = 32
 const BUILTIN_IDS = new Set(['verify-loop'])
+export const DEFAULT_AUTO_VERIFY_BUDGET_MS = 20_000
 
 export function objectRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
@@ -99,12 +102,14 @@ export function validateWorkflowRules(input: unknown): ResolvedWorkflowRule[] {
   })
 }
 
-export function resolveFixLoopConfig(input: FixLoopPluginConfig = {}): ResolvedFixLoopConfig {
+export function resolveFixLoopConfig(input: FixLoopPluginConfig = {}): Required<ResolvedFixLoopConfig> {
   const timeout = Number.isFinite(input.checkTimeoutMs) ? Math.trunc(input.checkTimeoutMs!) : 60_000
+  const budget = Number.isFinite(input.autoVerifyBudgetMs) ? Math.trunc(input.autoVerifyBudgetMs!) : DEFAULT_AUTO_VERIFY_BUDGET_MS
   const cycles = Number.isFinite(input.maxAutoVerifyCycles) ? Math.trunc(input.maxAutoVerifyCycles!) : 5
   return {
     enabled: input.enabled ?? true,
     checkTimeoutMs: Math.min(2_147_483_647, Math.max(5000, timeout)),
+    autoVerifyBudgetMs: Math.min(2_147_483_647, Math.max(1, budget)),
     maxAutoVerifyCycles: Math.max(1, Math.min(10, cycles)),
   }
 }
@@ -120,6 +125,7 @@ export function resolveInterstepConfig(input: InterstepPluginConfig = {}): Resol
 export const ConfigSchema = z.object({
   enabled: z.boolean().default(true).description('Enable in-session workflows.'),
   checkTimeoutMs: z.number().default(60_000).description('Timeout in ms per automatic verification.'),
+  autoVerifyBudgetMs: z.number().default(DEFAULT_AUTO_VERIFY_BUDGET_MS).description('Shared shell time budget in ms per automatic verification batch.'),
   maxAutoVerifyCycles: z.number().default(5).description('Maximum automatic post-edit checks per turn (1..10).'),
   allowWorkspaceReplay: z.boolean().default(false).description('Allow workspace rules to replay completed shell checks.'),
   workflows: z.transform(z.array(z.any()), validateWorkflowRules, true).default([])

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   canonicalCheckKey, extractCleanVerificationCommand, extractPromptVerificationCommands,
-  isFastStaticCheck, isSubsetCheckCommand, shellWords,
+  isFastStaticCheck, isSubsetCheckCommand, restrictsInferredChecks, shellWords,
 } from '../src/dsh/shell-command.js'
 
 describe('extractCleanVerificationCommand', () => {
@@ -99,5 +99,14 @@ describe('extractCleanVerificationCommand', () => {
     expect(isFastStaticCheck(shellWords('pnpm run typecheck')!)).toBe(true)
     expect(isFastStaticCheck(shellWords('ruff check src')!)).toBe(true)
     expect(isFastStaticCheck(shellWords('pnpm test')!)).toBe(false)
+  })
+
+  it('restricts inferred checks only when narrowing verification commands, not file paths', () => {
+    expect(restrictsInferredChecks('Edit only `src/foo.ts` and fix CI.')).toBe(false)
+    expect(restrictsInferredChecks('Only `src/utils/buffer.ts` changed; fix the failing checks.')).toBe(false)
+    expect(restrictsInferredChecks('Run only `pnpm run typecheck`.')).toBe(true)
+    expect(restrictsInferredChecks('Skip `pnpm test` for now.')).toBe(true)
+    expect(restrictsInferredChecks('跳过 `pnpm test`。')).toBe(true)
+    expect(restrictsInferredChecks('顺便改一下，只跑类型检查。')).toBe(true)
   })
 })

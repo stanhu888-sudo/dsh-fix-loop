@@ -55,6 +55,12 @@ interface HarnessOptions {
   readonly initialMessages?: Message[]
 }
 
+interface ToolResultOptions {
+  isError?: boolean
+  value?: Record<string, unknown>
+  durationMs?: number
+}
+
 export function createHarness(options: HarnessOptions) {
   const ctx = new Context()
   const registerTool = vi.fn()
@@ -109,7 +115,7 @@ export function createHarness(options: HarnessOptions) {
     const callId = ('manual-' + ++seq) as ToolCallId
     const exec = { name, arguments: args, agent, callId, signal: new AbortController().signal }
     ctx.emit('session/event', session as never, { type: 'tool/call', seq, data: { name, callId } } as never)
-    return (contentText: string, extra: { isError?: boolean; value?: Record<string, unknown> } = {}) => {
+    return (contentText: string, extra: ToolResultOptions = {}) => {
       const shell = name === 'pwsh' || name === 'bash'
       const defaults = shell ? { kind: 'foreground', cwd: resolve(options.cwd, String(args.workdir ?? '.')) } : {}
       const result = {
@@ -117,14 +123,21 @@ export function createHarness(options: HarnessOptions) {
         value: { ...defaults, ...extra.value },
         content: [{ type: 'text', text: contentText }],
       }
-      ctx.emit('tools/result', exec as never, result as never)
-      ctx.emit('session/event', session as never, { type: 'tool/result', seq: ++seq, data: { message: { toolCallId: callId } } } as never)
+      const publish = (result: ToolExecutionResult) => {
+        ctx.emit('tools/result', exec as never, result)
+        ctx.emit('session/event', session as never, { type: 'tool/result', seq: ++seq, data: { message: { toolCallId: callId } } } as never)
+      }
+      const duration = extra.durationMs
+      if (duration === undefined) return publish(result as ToolExecutionResult)
+      return ctx.waterfall('tools/execute', exec as never, async () => {
+        vi.advanceTimersByTime(duration)
+        return result as ToolExecutionResult
+      }).then(publish)
     }
   }
 
-  function postExecute(name: string, args: Record<string, unknown>, contentText: string,
-    extra: { isError?: boolean; value?: Record<string, unknown> } = {}) {
-    startExecute(name, args)(contentText, extra)
+  function postExecute(name: string, args: Record<string, unknown>, contentText: string, extra: ToolResultOptions = {}) {
+    return startExecute(name, args)(contentText, extra)
   }
 
   async function preStep(turn: number, userText?: string) {

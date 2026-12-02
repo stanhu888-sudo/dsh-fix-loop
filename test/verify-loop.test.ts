@@ -2,7 +2,7 @@ import { writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import type { Message } from '@deepseek-ai/dsh-llm'
 import { createUserMessage } from '@deepseek-ai/dsh-llm/message'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { matchSessionKnownSources, runChecksSequentially } from '../src/index.js'
 import { createHarness, makeNativeReadToolOutput, makeToolExchange, makeTempWorkspace } from './support/harness.js'
 
@@ -19,6 +19,132 @@ describe('plugin registration surface', () => {
     await disabledHarness.postExecute('pwsh', { command: 'node --test' }, 'not ok 1 - boom\n# fail 1', { value: { exitCode: 1 } })
     const next = await disabledHarness.preStep(1)
     expect(next.kind === 'enter' && next.messages.length).toBe(0)
+  })
+})
+
+describe('session check reuse and automatic verification budget', () => {
+  const typecheck = 'pnpm run typecheck'
+  const test = 'pnpm test'
+  const lint = 'pnpm run lint'
+  const failure = 'src/feature.ts(1,1): error TS2322: incompatible type'
+  const project = {
+    'package.json': JSON.stringify({ scripts: { typecheck: 'node -e ""', test: 'node -e ""', lint: 'node -e ""' } }),
+    'src/feature.ts': 'export const feature = true\n',
+  }
+
+  function replayedCommands(h: ReturnType<typeof createHarness>) {
+    return h.execute.mock.calls.map(([batch]) => JSON.parse(batch.calls[0]!.arguments).command)
+  }
+
+  async function nextNotice(h: ReturnType<typeof createHarness>, turn: number) {
+    const step = await h.preStep(turn)
+    return step.kind === 'enter' ? step.messages.flatMap((message) =>
+      message.content.flatMap((block) => block.type === 'text' ? [block.text] : [])).join('\n') : ''
+  }
+
+  it.each([false, true])('reuses checks across natural-language turns (current initial failure: %s)', async (failed) => {
+    const cwd = await makeTempWorkspace({ ...project, 'sub/package.json': project['package.json'] })
+    const h = createHarness({ cwd })
+    await h.preStep(1, '先看一下这个项目的检查结果。')
+    h.postExecute('pwsh', { command: test }, '', { value: { exitCode: 0 } })
+    h.postExecute('pwsh', { command: 'pnpm run test' }, '', { value: { exitCode: 0 } })
+    h.postExecute('pwsh', { command: lint, workdir: 'sub' }, '', { value: { exitCode: 0 } })
+    h.postExecute('pwsh', { command: lint, env: { MODE: 'ci' } }, '', { value: { exitCode: 0 } })
+    h.postExecute('pwsh', { command: lint }, '', { value: { exitCode: 0, sandbox: { mode: 'other' } } })
+    expect(await nextNotice(h, 1)).toBe('')
+
+    h.emitTurnEnd()
+    await h.preStep(2, '这个 bug 修一下，跑下测试。')
+    if (failed) {
+      h.postExecute('pwsh', { command: typecheck }, failure, { value: { exitCode: 1 } })
+      await h.preStep(2)
+    }
+    h.postExecute('edit', { file_path: 'src/feature.ts' }, 'edited')
+    if (!failed) h.postExecute('pwsh', { command: typecheck }, '', { value: { exitCode: 0 } })
+    expect(await nextNotice(h, 2)).toContain('`pnpm run test`: PASS')
+    expect(replayedCommands(h)).toEqual(failed ? [typecheck, 'pnpm run test'] : ['pnpm run test'])
+
+    h.emitTurnEnd()
+    await h.preStep(3, '顺便改一下这个文件，只跑类型检查。')
+    h.postExecute('edit', { file_path: 'src/feature.ts' }, 'edited')
+    h.postExecute('pwsh', { command: typecheck }, '', { value: { exitCode: 0 } })
+    expect(await nextNotice(h, 3)).toBe('')
+    expect(h.execute).toHaveBeenCalledTimes(failed ? 2 : 1)
+  })
+
+  it.each([false, true])('defers a measured slow gate across separate edits (slow primary: %s)', async (slowPrimary) => {
+    vi.useFakeTimers({ toFake: ['performance'] })
+    onTestFinished(() => vi.useRealTimers())
+    const cwd = await makeTempWorkspace(project)
+    const h = createHarness({ cwd })
+    await h.preStep(1, '看看 CI 检查情况。')
+    await h.postExecute('pwsh', { command: 'pnpm run test' }, '', { value: { exitCode: 0 }, durationMs: 45_000 })
+    await h.postExecute('pwsh', { command: typecheck }, '', { value: { exitCode: 0 }, durationMs: 1_000 })
+    await h.preStep(1)
+    h.emitTurnEnd()
+
+    await h.preStep(2, 'CI 挂了帮我修。')
+    await h.postExecute('pwsh', { command: slowPrimary ? test : typecheck }, failure, { value: { exitCode: 1 }, durationMs: 500 })
+    await h.preStep(2)
+    h.postExecute('edit', { file_path: 'src/feature.ts' }, 'edited')
+    const receipt = await nextNotice(h, 2)
+    expect(replayedCommands(h)).toEqual([typecheck])
+    expect(receipt).toContain('chain (1/2 PASS)')
+    expect(receipt).toContain('measured 45.0s against a 20.0s budget')
+    expect(receipt).toContain('After your edits are complete')
+    expect(receipt).not.toMatch(/`pnpm (?:run )?test`: PASS/)
+
+    h.postExecute('edit', { file_path: 'src/feature.ts' }, 'edited again')
+    expect(await nextNotice(h, 2)).toBe('')
+    expect(h.execute).toHaveBeenCalledTimes(1)
+
+    await h.postExecute('pwsh', { command: test }, '', { value: { exitCode: 0 }, durationMs: 46_000 })
+    expect(await nextNotice(h, 2)).toContain('`pnpm run typecheck`: PASS')
+    expect(replayedCommands(h)).toEqual([typecheck, typecheck])
+  })
+
+  it('shares the budget with cold companions and reports a timeout as pending', async () => {
+    vi.useFakeTimers({ toFake: ['performance'] })
+    onTestFinished(() => vi.useRealTimers())
+    const cwd = await makeTempWorkspace(project)
+    const h = createHarness({ cwd, config: { autoVerifyBudgetMs: 15_000 } })
+    h.execute.mockImplementation(async ({ calls: [call] }) => {
+      const args = JSON.parse(call!.arguments)
+      const timedOut = args.command !== typecheck
+      vi.advanceTimersByTime(timedOut ? args.timeoutMs : 12_000)
+      return {
+        results: [{ callId: call!.id, result: {
+          isError: false, value: { kind: 'foreground', cwd, exitCode: timedOut ? null : 0, timedOut }, content: [],
+        } }],
+        additionalContexts: [], concluded: false,
+      }
+    })
+    await h.preStep(1, 'Fix CI, then run `pnpm run typecheck`, `pnpm run lint` and `pnpm test`.')
+    h.postExecute('pwsh', { command: typecheck }, failure, { value: { exitCode: 1 } })
+    await h.preStep(1)
+    h.postExecute('edit', { file_path: 'src/feature.ts' }, 'edited')
+    const receipt = await nextNotice(h, 1)
+    expect(replayedCommands(h)).toEqual([typecheck, lint])
+    expect(h.execute.mock.calls.map(([batch]) => JSON.parse(batch.calls[0]!.arguments).timeoutMs)).toEqual([15_000, 3_000])
+    expect(receipt).toContain('chain (1/3 PASS)')
+    expect(receipt).toContain('`pnpm run lint`: the check reached the automatic time budget')
+    expect(receipt).toContain('`pnpm test`: the check does not fit in the remaining automatic time budget')
+
+    // A companion that only ran out of a short leftover slice (3s < 15s full budget) is not poisoned for a fresh batch.
+    h.execute.mockImplementation(async ({ calls: [call] }) => {
+      vi.advanceTimersByTime(4_000)
+      return {
+        results: [{ callId: call!.id, result: {
+          isError: false, value: { kind: 'foreground', cwd, exitCode: 0 }, content: [],
+        } }],
+        additionalContexts: [], concluded: false,
+      }
+    })
+    h.postExecute('edit', { file_path: 'src/feature.ts' }, 'edited again')
+    h.postExecute('pwsh', { command: typecheck }, '', { value: { exitCode: 0 } })
+    const retry = await nextNotice(h, 1)
+    expect(retry).toContain('`pnpm run lint`: PASS')
+    expect(retry).toContain('`pnpm test`: PASS')
   })
 })
 
@@ -673,5 +799,15 @@ describe('verification workflow', () => {
     const followText = follow.kind === 'enter' && follow.messages[0]!.content[0]!.type === 'text'
       ? follow.messages[0]!.content[0]!.text : ''
     expect(followText).toContain('Auto-verified `pnpm test`: PASS')
+
+    // The companion was run only by the plugin, and is available in the next turn.
+    h.emitTurnEnd()
+    await h.preStep(3, 'CI 挂了帮我修。')
+    h.postExecute('edit', { file_path: 'src/feature.js' }, 'edited')
+    h.postExecute('pwsh', { command: 'pnpm run typecheck' }, '', { value: { exitCode: 0, cwd } })
+    const reused = await h.preStep(3)
+    expect(h.execute).toHaveBeenCalledTimes(2)
+    expect(JSON.parse(h.execute.mock.calls[1]![0].calls[0]!.arguments).command).toBe('pnpm test')
+    expect(reused.kind === 'enter' && reused.messages[0]?.source).toMatchObject({ summary: 'Auto-verification passed' })
   })
 })

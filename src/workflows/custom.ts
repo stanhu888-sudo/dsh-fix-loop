@@ -94,10 +94,13 @@ function createRule(rule: ResolvedWorkflowRule, allowReplay: boolean): InSession
             const check = run.check
             const summary = `${label} automatic check`
             if (!check) {
+              const status = run.deferred
+                ? `deferred (${run.issue}). Run it in DSH after your edits are complete.`
+                : `incomplete (${run.issue}).`
               return {
                 exit: true,
                 contexts,
-                notice: { summary, text: `${summary} \`${initial.target.command.slice(0, 360)}\`: incomplete (${run.issue}).` },
+                notice: { summary, text: `${summary} \`${initial.target.command.slice(0, 360)}\`: ${status}` },
               }
             }
             if (!check.passed) {
@@ -113,19 +116,22 @@ function createRule(rule: ResolvedWorkflowRule, allowReplay: boolean): InSession
             const passed: Array<{ command: string; check: typeof check }> = [{ command: initial.target.command, check }]
             for (const nextCmd of rule.then ?? []) {
               if (step.signal.aborted) break
-              if (step.hasPassedAfterEdits(nextCmd, initial.target.cwd)) continue
+              if (step.hasPassedAfterEdits(nextCmd, initial.target.cwd, initial.target)) continue
               const nextRun = await step.replayCommand(initial, nextCmd, true)
               contexts.push(...nextRun.contexts)
+              const passedList = passed.map((p) => `\`${p.command.slice(0, 120)}\``).join(', ')
               if (!nextRun.check) {
+                const status = nextRun.deferred
+                  ? `deferred (${nextRun.issue}). Run it in DSH after your edits are complete.`
+                  : `incomplete (${nextRun.issue}).`
                 return {
                   exit: true,
                   contexts,
-                  notice: { summary, text: `${summary} \`${nextCmd.slice(0, 360)}\`: incomplete (${nextRun.issue}).` },
+                  notice: { summary, text: `${summary}: earlier gate(s) passed (${passedList}), \`${nextCmd.slice(0, 360)}\`: ${status}` },
                 }
               }
               if (!nextRun.check.passed) {
                 const detail = nextRun.check.summaryLines.slice(0, 3)
-                const passedList = passed.map((p) => `\`${p.command.slice(0, 120)}\``).join(', ')
                 const message = `${summary}: earlier gate(s) passed (${passedList}), \`${nextCmd.slice(0, 360)}\` FAIL (exit=${nextRun.check.exitCode ?? 'unknown'}).`
                 const blocks = await context({ ...initial, output: nextRun.check.rawOutput, exitCode: nextRun.check.exitCode }, step)
                 return {
