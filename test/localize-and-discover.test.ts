@@ -160,34 +160,6 @@ describe('localizeFailures', () => {
     expect(localizedPaths).toContain('src/pkg/utils.py')
     expect(localizedPaths).not.toContain('src/pkg/_parser.py')
   })
-
-  it('windows large multi-file compiler error files around failing lines instead of dumping full text', async () => {
-    const pad = Array.from({ length: 80 }, (_, idx) => `const pad_${idx} = ${idx}`).join('\n')
-    const files: Record<string, string> = {
-      'package.json': JSON.stringify({ name: 'tsc-windowed', type: 'module' }),
-      'src/api.ts': 'export const callApi = (opts: { id: number }) => opts.id\n',
-    }
-    const tscLines: string[] = []
-    for (let i = 1; i <= 5; i++) {
-      const rel = `src/service_${i}.ts`
-      files[rel] = `import { callApi } from './api'\n${pad}\nexport const run${i} = () => callApi(1, 2)\n`
-      tscLines.push(`${rel}(82,30): error TS2554: Expected 1 arguments, but got 2.`)
-    }
-    const cwd = await makeTempProject(files)
-    const localized = await localizeFailures({
-      cwd,
-      checkResults: [fakeFail(tscLines.join('\n'), 'pnpm exec tsc --noEmit')],
-      allowEditTests: false,
-    })
-
-    for (let i = 1; i <= 5; i++) {
-      const entry = localized.implFiles.find((f) => f.file === `src/service_${i}.ts`)
-      expect(entry).toBeDefined()
-      expect(entry?.isComplete).toBe(false)
-      expect(entry?.content).toContain(`callApi(1, 2)`)
-    }
-    expect(localized.implFiles.find((f) => f.file === 'src/api.ts')?.isComplete).toBe(true)
-  })
 })
 
 describe('0-LLM discoverTargetScope & extractLocalCheckScripts', () => {

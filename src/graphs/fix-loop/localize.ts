@@ -942,8 +942,7 @@ export async function localizeFailures(options: {
     // For large (>700 line / >24KB) files without explicit stack line numbers, anchor deterministically using
     // symbols from THAT file's own failing test(s) first (preventing noisy unrelated test suites from crowding it out!).
     const preferWindowedStack = meta.tier >= 2 && meta.lines.length > 0 && lines.length > 100
-    const preferWindowedCompiler = compilerErrorFiles.size >= 4 && compilerErrorFiles.has(absPath) && meta.lines.length > 0 && lines.length > 60
-    const isComplete = !preferWindowedStack && !preferWindowedCompiler && lines.length <= MAX_FULL_IMPL_LINES
+    const isComplete = !preferWindowedStack && lines.length <= MAX_FULL_IMPL_LINES
       && text.length <= Math.min(budget, MAX_FULL_IMPL_CHARS)
     let windowSeeds: number[] = []
     if (!isComplete) {
