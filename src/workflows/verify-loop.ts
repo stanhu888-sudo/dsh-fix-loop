@@ -26,11 +26,11 @@ const MAX_COMPANIONS = 3
 
 type PassedGate = { readonly command: string; readonly check: CheckCommandResult }
 
-/** Pure line-located lint diagnostics (Ruff/ESLint/Biome/etc.) already pinpoint file:line. */
-function hasOnlyLocatedLintDiagnostics(check: CheckCommandResult): boolean {
+/** Line-located static diagnostics (lint/type) already pinpoint exact file:line — never dump full files. */
+function hasOnlyLocatedStaticDiagnostics(check: CheckCommandResult): boolean {
   const { clusters } = parseAndClusterErrors(cleanBuildLog(check.rawOutput).cleaned, 30)
   return clusters.length > 0 && clusters.every((cluster) =>
-    cluster.category === 'lint' && cluster.locations.length > 0)
+    (cluster.category === 'lint' || cluster.category === 'type') && cluster.locations.length > 0)
 }
 
 function compactLocatedSummary(check: CheckCommandResult): string[] {
@@ -341,7 +341,7 @@ function verifyRun(
       switchActive(cmd, check)
       const environment = await environmentFailure(check, step, contexts)
       if (environment) return environment
-      if (hasOnlyLocatedLintDiagnostics(check)) {
+      if (hasOnlyLocatedStaticDiagnostics(check)) {
         return compactStaticFailure(cmd, check, contexts, undefined, passed)
       }
       let localized = await localize(check, step.signal)
@@ -403,9 +403,11 @@ function verifyRun(
 
     const environment = await environmentFailure(check, step, contexts)
     if (environment) return environment
-    // Pure line-located lint errors already tell the agent exact file:line — keep the loop armed
-    // without dumping full files upfront; escalate to full-file context only if an edit cycle stalls.
-    if (!fresh && hasOnlyLocatedLintDiagnostics(check)) return KEEP_WORKFLOW
+    // Line-located static diagnostics (lint/type) already tell the agent exact file:line — keep the
+    // loop armed for auto-replay + companion chaining without dumping full files into uncached input.
+    if (hasOnlyLocatedStaticDiagnostics(check)) {
+      return fresh ? compactStaticFailure(activeCommand, check, contexts) : KEEP_WORKFLOW
+    }
     let localized = await localize(check, step.signal)
     if (!discoveredOnce && !step.signal.aborted) {
       const checkScripts = await extractLocalCheckScripts([activeCommand], cwd, step.signal).catch(() => [])
@@ -443,7 +445,7 @@ function verifyRun(
 
       const previousScore = failureScore
       failureScore = check.failureScore
-      if (hasOnlyLocatedLintDiagnostics(check) && failureScore < previousScore) {
+      if (hasOnlyLocatedStaticDiagnostics(check)) {
         return compactStaticFailure(activeCommand, check, run.contexts, previousScore)
       }
       let localized = await localize(check, step.signal)

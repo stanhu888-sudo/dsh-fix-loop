@@ -1,7 +1,7 @@
 {
   "name": "dsh-interstep",
   "version": "0.1.0",
-  "description": "In-session verification, diff review, and project workflows for DeepSeek Harness.",
+  "description": "In-session verification chains and project workflows for DeepSeek Harness.",
   "license": "MIT",
   "type": "module",
   "main": "lib/index.js",
@@ -26,7 +26,6 @@
     "cordis",
     "agent",
     "verification",
-    "code-review",
     "workflow"
   ],
   "scripts": {

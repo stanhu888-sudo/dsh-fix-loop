@@ -2,14 +2,12 @@ import { isAbsolute } from 'node:path'
 import { objectRecord, validateWorkflowRules, type ResolvedInterstepConfig, type ResolvedWorkflowRule } from '../config.js'
 import { allowsCustomReplay, sameShellTarget, shellWords } from '../dsh/shell-command.js'
 import { resolveScopedPath, type WorkspaceFiles } from '../graphs/scoped-files.js'
-import { parseUnifiedDiff } from '../graphs/unified-diff.js'
 import { localizeFailures } from '../graphs/verify-loop/localize.js'
 import { collectSourceContext, renderSourceFile, unseenFiles, type ContextCandidate } from '../runtime/context.js'
 import {
   afterAllEdits, EXIT_WORKFLOW,
   type InSessionWorkflow, type StepContext, type ShellCall, type WorkflowOutcome,
 } from '../runtime/index.js'
-import { diffCandidates, diffDirectory } from './diff-review.js'
 
 const MAX_CHARS = 12_000
 const MAX_FILES = 6
@@ -45,11 +43,6 @@ function createRule(rule: ResolvedWorkflowRule, allowReplay: boolean): InSession
           if (isAbsolute(relative)) continue
           const path = resolveScopedPath(step.files.root, relative)
           if (path) candidates.push({ path, reason: 'project workflow reference' })
-        }
-        if (rule.preload?.autoLocate === 'diff') {
-          const diff = parseUnifiedDiff(call.output, call.truncated)
-          const base = diffDirectory(call) ?? call.target.cwd
-          if (diff.files.length) candidates.push(...await diffCandidates(diff, base, step))
         }
         const result = await collectSourceContext(candidates, step, MAX_FILES, MAX_CHARS - 1000)
         if (step.editing) await step.observe(call.exec, result.editable)

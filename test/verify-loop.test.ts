@@ -487,7 +487,7 @@ describe('verification workflow', () => {
     expect(envMsg.messages[0]!.content[0]!.text).toContain('Environment issue detected (missing-command)')
   })
 
-  it('skips initial full-file preload for located lint diagnostics, stays compact on progress, and escalates on stall', async () => {
+  it('keeps located lint/type diagnostics compact across initial, progress, and stalled cycles without full-file preload', async () => {
     const cwd = await makeTempWorkspace({
       'src/helper.py': 'def clean(x):\n    return x.strip()\n',
       'src/app.py': 'from .helper import clean\ndef run(x):\n    val = clean(x)\n    x == None\n    return x\n',
@@ -507,7 +507,7 @@ describe('verification workflow', () => {
     expect(initial.kind === 'enter' && initial.messages).toEqual([])
     expect(h.observedEvents).toHaveLength(0)
 
-    // Partial edit makes progress (2 -> 1): returns compact diagnostics without dumping full source files
+    // Partial edit makes progress (2 -> 1): compact remaining diagnostics, no full-file dump
     h.execute.mockImplementationOnce(async ({ calls: [call] }) => ({
       results: [{
         callId: call!.id, result: {
@@ -526,7 +526,7 @@ describe('verification workflow', () => {
     expect(progressText).toContain('## Remaining Diagnostics')
     expect(progressText).not.toContain('<file path="src/app.py"')
 
-    // Stalled edit (1 -> 1): escalates and preloads full source file with fs/observed
+    // Even when stalled (1 -> 1), line-located lint/type errors stay compact and avoid uncached full-file bloat
     h.execute.mockImplementationOnce(async ({ calls: [call] }) => ({
       results: [{
         callId: call!.id, result: {
@@ -541,8 +541,9 @@ describe('verification workflow', () => {
     expect(stalled.kind === 'enter' && stalled.messages).toHaveLength(1)
     const stalledText = stalled.kind === 'enter' && stalled.messages[0]!.content[0]!.type === 'text'
       ? stalled.messages[0]!.content[0]!.text : ''
-    expect(stalledText).toContain('<file path="src/app.py"')
-    expect(h.observedEvents.length).toBeGreaterThanOrEqual(1)
+    expect(stalledText).toContain('## Remaining Diagnostics')
+    expect(stalledText).not.toContain('<file path="src/app.py"')
+    expect(h.observedEvents).toHaveLength(0)
   })
 
   it('chains companion verification gates after edits and hands off when a companion fails', async () => {
@@ -565,10 +566,10 @@ describe('verification workflow', () => {
     const h = createHarness({ cwd })
     await h.preStep(1, 'Run `pnpm run typecheck` and fix until `pnpm run typecheck` and `pnpm test` pass. Do not run `pnpm run missing`.')
 
-    // 1. Primary typecheck fails -> preloads src/types.js
+    // 1. Primary typecheck fails (located static -> arms silently without full-file preload)
     h.postExecute('pwsh', { command: 'pnpm run typecheck' }, 'src/types.js(1,1): error TS2322: bad type', { value: { exitCode: 2, cwd } })
     const initial = await h.preStep(1)
-    expect(initial.kind === 'enter' && initial.messages).toHaveLength(1)
+    expect(initial.kind === 'enter' && initial.messages).toEqual([])
 
     // 2. Edit fixes typecheck, auto-replay passes typecheck AND immediately chains `pnpm test` which FAILS!
     const realTestFail = await runChecksSequentially(['node --test'], cwd, 20_000)

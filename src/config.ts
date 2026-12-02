@@ -6,7 +6,7 @@ export interface WorkflowRule {
   readonly enabled?: boolean
   readonly priority?: number
   readonly trigger: { readonly prefix: string; readonly exit: 'non-zero' | 'zero' }
-  readonly preload?: { readonly files?: readonly string[]; readonly autoLocate?: 'errors' | 'diff' }
+  readonly preload?: { readonly files?: readonly string[]; readonly autoLocate?: 'errors' }
   readonly afterEdit?: 'replay-trigger'
   readonly then?: readonly string[]
   readonly maxCycles?: number
@@ -38,7 +38,7 @@ export interface ResolvedInterstepConfig extends ResolvedFixLoopConfig {
 }
 
 const MAX_RULES = 32
-const BUILTIN_IDS = new Set(['verify-loop', 'diff-review'])
+const BUILTIN_IDS = new Set(['verify-loop'])
 
 export function objectRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
@@ -89,7 +89,7 @@ export function validateWorkflowRules(input: unknown): ResolvedWorkflowRule[] {
       const spec = objectRecord(rule.preload)
       if (!spec || !onlyKeys(spec, ['files', 'autoLocate'])) throw invalid()
       const { files, autoLocate } = spec
-      if (autoLocate !== undefined && autoLocate !== 'errors' && autoLocate !== 'diff') throw invalid()
+      if (autoLocate !== undefined && autoLocate !== 'errors') throw invalid()
       if (files !== undefined && (!Array.isArray(files) || files.length > 8
         || Array.from(files).some((file) => typeof file !== 'string' || !file.trim() || file.length > 512))) throw invalid()
       preload = { files, autoLocate }

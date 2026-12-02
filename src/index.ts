@@ -3,7 +3,6 @@ import type {} from '@deepseek-ai/dsh-tools'
 import { ConfigSchema, resolveInterstepConfig, type InterstepPluginConfig } from './config.js'
 import { registerWorkflows } from './runtime/index.js'
 import { projectWorkflows } from './workflows/custom.js'
-import { diffReview } from './workflows/diff-review.js'
 import { verifyLoop } from './workflows/verify-loop.js'
 
 export { ConfigSchema, resolveFixLoopConfig, resolveInterstepConfig } from './config.js'
@@ -41,5 +40,5 @@ export const Config = ConfigSchema
 /** Mount the in-session workflows onto a DSH Context. */
 export function apply(ctx: Context, rawConfig: InterstepPluginConfig = {}): void {
   const config = resolveInterstepConfig(rawConfig)
-  registerWorkflows(ctx, config, [verifyLoop, diffReview], (files, signal) => projectWorkflows(config, files, signal))
+  registerWorkflows(ctx, config, [verifyLoop], (files, signal) => projectWorkflows(config, files, signal))
 }
