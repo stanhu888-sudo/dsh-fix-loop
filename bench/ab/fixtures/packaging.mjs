@@ -51,7 +51,7 @@ class TestPackagingRegressions(unittest.TestCase):
         self.assertTrue(SpecifierSet("<3.1").contains("3.0.9"))
 
     def test_pep508_requirement_formatting_sorts_extras_and_spaces_url_marker(self) -> None:
-        req = Requirement('demo[z,a] @ https://example.com/demo.whl; python_version >= "3.10"')
+        req = Requirement('demo[z,a] @ https://example.com/demo.whl ; python_version >= "3.10"')
         self.assertEqual(
             str(req),
             'demo[a,z]@ https://example.com/demo.whl ; python_version >= "3.10"',

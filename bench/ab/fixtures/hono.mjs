@@ -203,7 +203,7 @@ describe('HTTPException options-object migration', () => {
   it('enforces bodyLimit, csrf, ipRestriction, timeout, and validator with migrated HTTPException', async () => {
     const app = new Hono()
     app.use('/limit/*', bodyLimit({ maxSize: 4 }))
-    app.post('/limit/upload', (c) => c.text('ok'))
+    app.post('/limit/upload', async (c) => c.text(await c.req.text()))
 
     app.use('/csrf/*', csrf({ origin: 'https://app.example.com' }))
     app.post('/csrf/submit', (c) => c.text('ok'))
@@ -290,7 +290,8 @@ describe('Hono PR branch regression suite', () => {
 
   it('cookie parser strips quoted values and enforces __Host- path="/" rule', () => {
     expect(parse('session="abc123"; theme=dark')).toEqual({ session: 'abc123', theme: 'dark' })
-    expect(() => serialize('__Host-id', '1', { secure: true, path: '/admin' })).toThrow(/Path/)
+    const hostCookie: string = '__Host-id'
+    expect(() => serialize(hostCookie, '1', { secure: true })).toThrow(/Path/)
     expect(serialize('__Host-id', '1', { secure: true, path: '/' })).toContain('__Host-id=1')
   })
 
