@@ -24,6 +24,48 @@ describe('extractCleanVerificationCommand', () => {
     expect(extractCleanVerificationCommand('node --test 2>&1')).toBe('node --test')
   })
 
+  it.each([
+    'eslint src',
+    'pnpm -C packages/api exec biome check src',
+    'ruff check --output-format=concise src',
+    'ruff format --check src',
+    'golangci-lint run ./...',
+    'cargo clippy --all-targets',
+    'cargo check --workspace',
+    'go build ./...',
+    'go vet ./...',
+    'python -m mypy src',
+    'uv run pyright src',
+    'vite build',
+    'pnpm exec webpack build',
+    'tsup src/main.ts',
+    'semgrep scan --json --error',
+    'terraform -chdir=infra validate -json',
+    'terraform plan -detailed-exitcode',
+    'helm template charts/app',
+    'docker build -f Dockerfile .',
+    'ajv validate -s schema.json -d examples.json',
+    'node scripts/validate-openapi.mjs',
+  ])('recognizes %s as a check', (command) => {
+    expect(extractCleanVerificationCommand(command)).toBe(command)
+  })
+
+  it.each([
+    'ruff format src',
+    'biome check --write src',
+    'eslint --fix src',
+    'vite --host',
+    'terraform apply',
+    'terraform plan -out=deployment.plan',
+    'helm template charts/app --output-dir charts/out',
+    'docker build --push .',
+    'pnpm dlx ruff check src',
+    'tsc $unsafe',
+    'node scripts/validate-openapi.mjs "unterminated',
+  ])('ignores mutating and ambiguous invocations of %s', (command) => {
+    expect(extractCleanVerificationCommand(command)).toBeUndefined()
+  })
+
   it('leaves compound commands and validation pipes intact for the owning Agent', () => {
     expect(extractCleanVerificationCommand('cd sub; node --test 2>&1 | Select-Object -Last 80')).toBeUndefined()
     expect(extractCleanVerificationCommand('git status && pytest -q')).toBeUndefined()

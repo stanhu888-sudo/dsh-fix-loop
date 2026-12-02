@@ -1,12 +1,6 @@
 import { existsSync } from 'node:fs'
-import { createRequire } from 'node:module'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import type ts from 'typescript'
-
-export function withinWorkspace(cwd: string, path: string): boolean {
-  const rel = relative(cwd, path)
-  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
-}
+import { dirname, join, resolve } from 'node:path'
+import { withinWorkspace, type WorkspaceFiles } from './scoped-files.js'
 
 export function nearestWorkspaceFile(cwd: string, from: string, name: string): string | undefined {
   let dir = dirname(from)
@@ -20,49 +14,93 @@ export function nearestWorkspaceFile(cwd: string, from: string, name: string): s
   return undefined
 }
 
-export function projectTypeScript(cwd: string): typeof ts | undefined {
-  for (const from of [join(resolve(cwd), 'package.json'), import.meta.url]) {
-    try { return createRequire(from)('typescript') as typeof ts } catch { /* Optional project compiler. */ }
+type ProjectOptions = {
+  readonly baseUrl?: string
+  readonly pathBase?: string
+  readonly paths?: Record<string, unknown>
+}
+
+function parseJsonc(text: string) {
+  const uncommented = text.replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g,
+    (token) => token.startsWith('"') ? token : ' ')
+  return JSON.parse(uncommented.replace(/^\uFEFF/, '').replace(/"(?:\\.|[^"\\])*"|,(?=\s*[\]}])/g,
+    (token) => token.startsWith('"') ? token : '')) as {
+    extends?: unknown
+    compilerOptions?: { baseUrl?: unknown; paths?: unknown }
   }
-  return undefined
 }
 
-export function readTypeScriptConfig(
-  compiler: typeof ts, path: string, includeFiles = false,
-): ts.ParsedCommandLine {
-  const config = compiler.readConfigFile(path, compiler.sys.readFile)
-  if (config.error) throw new Error(compiler.flattenDiagnosticMessageText(config.error.messageText, '\n'))
-  const parsed = compiler.parseJsonConfigFileContent(
-    config.config, includeFiles ? compiler.sys : { ...compiler.sys, readDirectory: () => [] }, dirname(path), undefined, path,
-  )
-  const error = parsed.errors.find((diagnostic) => diagnostic.code !== 18003)
-  if (error) throw new Error(compiler.flattenDiagnosticMessageText(error.messageText, '\n'))
-  return parsed
-}
+/** Resolve local TypeScript aliases from data files, including relative config inheritance. */
+export function createProjectModuleResolver(cwd: string, workspace: WorkspaceFiles) {
+  const configs = new Map<string, Promise<ProjectOptions | undefined>>()
 
-/** Resolve workspace sources from the importing file's own tsconfig, including inherited path maps. */
-export function createProjectModuleResolver(cwd: string) {
-  const configs = new Map<string, {
-    compiler: typeof ts; options: ts.CompilerOptions; cache: ts.ModuleResolutionCache
-  } | undefined>()
-  return (specifier: string, from: string): string | undefined => {
-    if (!/\.[cm]?[jt]sx?$/i.test(from)) return undefined
-    const path = nearestWorkspaceFile(cwd, from, 'tsconfig.json')
-    if (!path) return undefined
-    if (!configs.has(path)) {
-      const compiler = projectTypeScript(dirname(path))
-      try {
-        const options = compiler && readTypeScriptConfig(compiler, path).options
-        const cache = options && compiler.createModuleResolutionCache(dirname(path),
-          (file) => compiler.sys.useCaseSensitiveFileNames ? file : file.toLowerCase(), options)
-        configs.set(path, compiler && options && cache ? { compiler, options, cache } : undefined)
-      } catch { configs.set(path, undefined) }
+  async function readOptions(file: string, visited: ReadonlySet<string>, budget: { remaining: number }): Promise<ProjectOptions | undefined> {
+    if (visited.has(file) || visited.size >= 8 || budget.remaining-- <= 0) return undefined
+    const raw = await workspace.read(file, undefined, 64 * 1024)
+    if (!raw) return undefined
+    try {
+      const config = parseJsonc(raw)
+      const options = config.compilerOptions
+      const dir = dirname(file)
+      let inherited: ProjectOptions = {}
+      const chain = Array.isArray(config.extends) ? config.extends.slice(0, 8) : [config.extends]
+      if (chain.length) {
+        const nextVisited = new Set([...visited, file])
+        for (const parent of chain) {
+          if (typeof parent !== 'string' || !/^\.\.?[\\/]/.test(parent)) continue
+          const path = resolve(dir, parent.endsWith('.json') ? parent : parent + '.json')
+          inherited = { ...inherited, ...await readOptions(path, nextVisited, budget) }
+        }
+      }
+      const paths = options?.paths && typeof options.paths === 'object' && !Array.isArray(options.paths)
+        ? options.paths as Record<string, unknown> : undefined
+      return {
+        baseUrl: typeof options?.baseUrl === 'string' ? resolve(dir, options.baseUrl) : inherited.baseUrl,
+        pathBase: paths ? dir : inherited.pathBase,
+        paths: paths ?? inherited.paths,
+      }
+    } catch {
+      return undefined
     }
-    const config = configs.get(path)
+  }
+
+  async function resolveSource(path: string): Promise<string | undefined> {
+    const stem = path.replace(/\.[cm]?[jt]sx?$/i, '')
+    for (const candidate of [path, ...['.ts', '.tsx', '.mts', '.cts', '.js', '.mjs', '.jsx'].map((ext) => stem + ext),
+      ...['index.ts', 'index.tsx', 'index.js'].map((name) => join(path, name))]) {
+      if (await workspace.file(candidate)) return candidate
+    }
+    return undefined
+  }
+
+  return async (specifier: string, from: string): Promise<string | undefined> => {
+    if (!/\.[cm]?[jt]sx?$/i.test(from) || /^(?:[./\\]|node:)/.test(specifier)) return undefined
+    const configFile = nearestWorkspaceFile(cwd, from, 'tsconfig.json')
+    if (!configFile) return undefined
+    let pending = configs.get(configFile)
+    if (!pending) {
+      pending = readOptions(configFile, new Set(), { remaining: 24 })
+      configs.set(configFile, pending)
+    }
+    const config = await pending
     if (!config) return undefined
-    const { compiler, options, cache } = config
-    const module = compiler.resolveModuleName(specifier, from, options, compiler.sys, cache).resolvedModule
-    const file = module && resolve(module.resolvedFileName)
-    return file && withinWorkspace(cwd, file) && !/(?:^|[\\/])(?:node_modules|\.git)(?:[\\/]|$)|\.d\.[cm]?ts$/i.test(relative(cwd, file)) ? file : undefined
+    const paths = config.paths ?? {}
+    const patterns = Object.keys(paths).filter((pattern) => {
+      if (!pattern.includes('*')) return pattern === specifier
+      const [before, after, extra] = pattern.split('*')
+      return extra === undefined && specifier.length >= before!.length + after!.length
+        && specifier.startsWith(before!) && specifier.endsWith(after!)
+    }).sort((a, b) => Number(a.includes('*')) - Number(b.includes('*')) || b.split('*')[0]!.length - a.split('*')[0]!.length)
+    const match = patterns[0]
+    if (match && Array.isArray(paths[match])) {
+      const [before, after] = match.split('*')
+      const wildcard = after === undefined ? '' : specifier.slice(before!.length, specifier.length - after.length)
+      for (const target of paths[match].slice(0, 16)) {
+        if (typeof target !== 'string') continue
+        const path = await resolveSource(resolve(config.baseUrl ?? config.pathBase ?? dirname(configFile), target.replace('*', wildcard)))
+        if (path) return path
+      }
+    }
+    return config.baseUrl ? resolveSource(resolve(config.baseUrl, specifier)) : undefined
   }
 }

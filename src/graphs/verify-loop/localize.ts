@@ -1,15 +1,15 @@
-import { readdir, readFile, realpath, stat } from 'node:fs/promises'
+import { readdir } from 'node:fs/promises'
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { isPhysicalPath, pathKey } from '../scoped-files.js'
+import { openWorkspace, pathKey, resolveScopedPath, sourceFingerprint, withinWorkspace } from '../scoped-files.js'
+import { allocateCharBudgets, fitWindowedExcerpt } from '../source-context.js'
 import { cleanBuildLog } from '../triage/cleaner.js'
 import { parseAndClusterErrors } from '../triage/parsers.js'
-import { createProjectModuleResolver, nearestWorkspaceFile, withinWorkspace } from '../typescript-project.js'
+import { createProjectModuleResolver, nearestWorkspaceFile } from '../typescript-project.js'
 import { parseOrderedStageFailure } from './checks.js'
 import type { CheckCommandResult, FailingAssertionItem, LocalizedSourceFile } from './types.js'
 
-const TEST_FILE_RE = /(?:^|\/)(?:__tests__|tests?|spec|specs|e2e|fixtures?|mocks?)\/|[._-](?:test|spec)\.[^/]+$|(?:^|\/)test_[^/]+\.py$|(?:Tests?|IT)\.java$/i
-const SKIP_PATH_RE = /(?:^|\/)(?:node_modules|\.git|\.venv|venv|dist|build|target|\.pnpm)\//i
+const TEST_FILE_RE = /(?:^|\/)(?:__tests__|tests?|spec|specs|e2e|fixtures?|mocks?)\/|[._-](?:test|spec)\.[^/]+$|(?:^|\/)test(?:_[^/]+)?\.py$|_test\.(?:go|py)$|(?:Tests?|IT)\.java$/i
 const C_FAMILY_RE = /\.(?:c|cc|cpp|cxx|c\+\+|h|hh|hpp|hxx|h\+\+)$/i
 
 /**
@@ -42,17 +42,14 @@ export function isTestFilePath(filePath: string): boolean {
 }
 
 export function resolveInsideCwd(file: string, cwd: string): string | undefined {
-  if (!file || file.startsWith('node:') || file.startsWith('<')) return undefined
-  const candidate = isAbsolute(file) ? resolve(file) : resolve(cwd, file)
-  const rel = normSlash(relative(cwd, candidate))
-  if (!withinWorkspace(cwd, candidate)) return undefined
-  if (SKIP_PATH_RE.test(rel)) return undefined
-  return candidate
+  return resolveScopedPath(cwd, file)
 }
 
 function commandDirectory(cwd: string, command: string): string {
   const option = /(?:^|\s)(?:-C|--dir|--prefix)\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))/.exec(command)
-  return option ? resolve(cwd, option[1] ?? option[2] ?? option[3]!) : cwd
+  const terraform = /(?:^|\s)-chdir=(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))/.exec(command)
+  const dir = option ?? terraform
+  return dir ? resolve(cwd, dir[1] ?? dir[2] ?? dir[3]!) : cwd
 }
 
 function diagnosticPaths(cwd: string, workspaceFile: (file: string) => Promise<boolean>, signal?: AbortSignal) {
@@ -69,14 +66,15 @@ function diagnosticPaths(cwd: string, workspaceFile: (file: string) => Promise<b
     if (!files) {
       files = []
       const dirs = [cwd]
-      while (dirs.length && !signal?.aborted) {
+      let scannedDirectories = 0
+      while (dirs.length && scannedDirectories++ < 80 && files.length < 500 && !signal?.aborted) {
         const dir = dirs.pop()!
         const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
         for (const entry of entries) {
           const full = join(dir, entry.name)
-          if (entry.name.startsWith('.') || !resolveInsideCwd(full, cwd) || SKIP_PATH_RE.test(`${normSlash(relative(cwd, full))}/`)) continue
+          if (entry.name.startsWith('.') || !resolveInsideCwd(full, cwd)) continue
           if (entry.isDirectory()) dirs.push(full)
-          else if (entry.isFile()) files.push(full)
+          else if (entry.isFile() && files.length < 500) files.push(full)
         }
       }
     }
@@ -87,19 +85,16 @@ function diagnosticPaths(cwd: string, workspaceFile: (file: string) => Promise<b
       matches.push(file)
       if (matches.length > 1) return undefined
     }
-    return matches[0]
+    const file = matches[0]
+    return file && await workspaceFile(file) ? file : undefined
   }
 }
 
-async function isRegularFile(p: string): Promise<boolean> {
-  try {
-    return (await stat(p)).isFile()
-  } catch {
-    return false
-  }
-}
-
-export async function resolveRelativeModulePath(fromAbsFile: string, specifier: string, cwd: string): Promise<string | undefined> {
+export async function resolveRelativeModulePath(
+  fromAbsFile: string, specifier: string, cwd: string,
+  file?: (path: string) => Promise<boolean>,
+): Promise<string | undefined> {
+  const workspaceFile = file ?? (await openWorkspace(cwd)).file
   // Support Python workspace-root imports encoded with `@pyroot:` prefix
   if (specifier.startsWith('@pyroot:')) {
     const modPath = specifier.slice('@pyroot:'.length)
@@ -109,7 +104,7 @@ export async function resolveRelativeModulePath(fromAbsFile: string, specifier: 
       const pyBase = resolve(base, modPath)
       for (const cand of [`${pyBase}.py`, join(pyBase, '__init__.py')]) {
       const safe = resolveInsideCwd(cand, cwd)
-      if (safe && (await isRegularFile(safe))) return safe
+      if (safe && (await workspaceFile(safe))) return safe
       }
     }
     return undefined
@@ -136,7 +131,7 @@ export async function resolveRelativeModulePath(fromAbsFile: string, specifier: 
   for (const cand of candidates) {
     const safe = resolveInsideCwd(cand, cwd)
     if (!safe) continue
-    if (await isRegularFile(safe)) return safe
+    if (await workspaceFile(safe)) return safe
   }
   return undefined
 }
@@ -215,13 +210,13 @@ function namedModuleBindings(text: string, kind: 'import' | 'export') {
 }
 
 /** Guess sibling implementation file for a test file (e.g. `src/utils/cookie.test.ts` -> `src/utils/cookie.ts`). */
-async function findSiblingImplFile(testAbsPath: string, cwd: string): Promise<string | undefined> {
+async function findSiblingImplFile(testAbsPath: string, cwd: string, workspaceFile: (path: string) => Promise<boolean>): Promise<string | undefined> {
   const withoutTest = testAbsPath.replace(/[._-](?:test|spec)(\.[^\\/]+)$/i, '$1')
     .replace(/([\\/])test_([^\\/]+\.py)$/i, '$1$2')
     .replace(/([\\/])src([\\/])test([\\/])java([\\/].+?)(?:Tests?|IT)\.java$/, '$1src$2main$3java$4.java')
   if (withoutTest !== testAbsPath) {
     const safe = resolveInsideCwd(withoutTest, cwd)
-    if (safe && (await isRegularFile(safe))) return safe
+    if (safe && (await workspaceFile(safe))) return safe
   }
   return undefined
 }
@@ -322,84 +317,6 @@ function isThinBarrelFile(sourceText: string): boolean {
   return nonEmpty.length > 0 && nonEmpty.length <= 20 && nonEmpty.every((l) => /^export\b/.test(l))
 }
 
-function buildWindowedExcerpt(
-  lines: readonly string[],
-  targetLines: readonly number[],
-  radius: number,
-  maxWindows = 4,
-  options?: { readonly numberLines?: boolean; readonly includeHeaderLines?: number },
-): string {
-  if (lines.length === 0) return ''
-  const targetSet = new Set(targetLines.map((l) => Math.max(1, Math.min(lines.length, l))))
-  const sorted = [...targetSet].sort((a, b) => a - b)
-  const seeds = sorted.length > 0 ? sorted : [1]
-
-  const windows: Array<{ start: number; end: number }> = []
-  const headerMax = options?.includeHeaderLines ?? 0
-  if (headerMax > 0 && lines.length > 0) {
-    windows.push({ start: 1, end: Math.min(lines.length, headerMax) })
-  }
-
-  for (const ln of seeds) {
-    const start = Math.max(1, ln - radius)
-    const end = Math.min(lines.length, ln + radius)
-    const prev = windows[windows.length - 1]
-    if (prev && start <= prev.end + 3) {
-      prev.end = Math.max(prev.end, end)
-    } else if (windows.length < maxWindows + (headerMax > 0 ? 1 : 0)) {
-      windows.push({ start, end })
-    }
-  }
-
-  const numberLines = options?.numberLines === true
-  return windows
-    .map((w) => {
-      const header = `// --- Lines ${w.start}-${w.end} of ${lines.length} ---`
-      const slice = lines.slice(w.start - 1, w.end)
-      const body = numberLines
-        ? slice
-            .map((text, idx) => {
-              const ln = w.start + idx
-              const marker = targetSet.has(ln) ? '>' : ' '
-              return `${marker} ${String(ln).padStart(4)} | ${text}`
-            })
-            .join('\n')
-        : slice.join('\n')
-      return `${header}\n${body}`
-    })
-    .join('\n\n')
-}
-
-function fitWindowedExcerpt(
-  lines: readonly string[],
-  targetLines: readonly number[],
-  radius: number,
-  maxWindows: number,
-  maxChars: number,
-  options?: { readonly numberLines?: boolean; readonly includeHeaderLines?: number },
-): string {
-  const full = buildWindowedExcerpt(lines, targetLines, radius, maxWindows, options)
-  if (full.length <= maxChars) return full
-
-  // Keep the failure anchors before spending space on surrounding lines or setup.
-  const lineNumbers = { numberLines: options?.numberLines }
-  for (let span = radius; span > 0; span = Math.floor(span / 2)) {
-    const excerpt = buildWindowedExcerpt(lines, targetLines, span, maxWindows, lineNumbers)
-    if (excerpt.length <= maxChars) return excerpt
-  }
-
-  const excerpts: string[] = []
-  let remaining = maxChars
-  for (const line of new Set(targetLines.length ? targetLines : [1])) {
-    const excerpt = buildWindowedExcerpt(lines, [line], 0, 1, lineNumbers)
-    if (excerpt.length > remaining) continue
-    excerpts.push(excerpt)
-    remaining -= excerpt.length + 2
-    if (excerpts.length >= maxWindows) break
-  }
-  return excerpts.join('\n\n')
-}
-
 export interface LocalizationResult {
   readonly failingAssertions: readonly FailingAssertionItem[]
   readonly failingFiles: readonly string[]
@@ -428,14 +345,14 @@ export async function localizeFailures(options: {
   readonly signal?: AbortSignal
 }): Promise<LocalizationResult> {
   const { cwd, checkResults, targetFiles, signal } = options
-  const resolveProject = createProjectModuleResolver(cwd)
-  const physicalCwd = await realpath(cwd)
-  const workspaceFile = async (file: string) => await isPhysicalPath(cwd, physicalCwd, file).catch(() => false) && await isRegularFile(file)
+  const scope = await openWorkspace(cwd)
+  const resolveProject = createProjectModuleResolver(cwd, scope)
+  const workspaceFile = scope.file
   const resolveDiagnostic = diagnosticPaths(cwd, workspaceFile, signal)
   const goModules = new Map<string, string | undefined>()
   const rustPackages = new Map<string, string | undefined>()
   const goSources = async (directory: string) => {
-    if (!resolveInsideCwd(directory, cwd) || !await isPhysicalPath(cwd, physicalCwd, directory).catch(() => false)) return []
+    if (!await scope.directory(directory)) return []
     const entries = await readdir(directory, { withFileTypes: true }).catch(() => [])
     return entries.filter((entry) => entry.isFile() && entry.name.endsWith('.go') && !entry.name.endsWith('_test.go'))
       .sort((a, b) => a.name.localeCompare(b.name)).map((entry) => join(directory, entry.name))
@@ -446,14 +363,14 @@ export async function localizeFailures(options: {
       const manifest = nearestWorkspaceFile(cwd, from, 'go.mod')
       if (!manifest || !await workspaceFile(manifest)) return []
       if (!goModules.has(manifest)) {
-        const source = await readFile(manifest, { encoding: 'utf8', signal }).catch(() => '')
+        const source = (await scope.read(manifest, signal)) ?? ''
         goModules.set(manifest, /^module\s+([\w./-]+)/m.exec(source)?.[1])
       }
       const name = goModules.get(manifest)
       return name && (specifier === name || specifier.startsWith(`${name}/`))
         ? goSources(resolve(dirname(manifest), specifier.slice(name.length).replace(/^\//, ''))) : []
     }
-    let found = resolveProject(specifier, from) ?? await resolveRelativeModulePath(from, specifier, cwd)
+    let found = await resolveProject(specifier, from) ?? await resolveRelativeModulePath(from, specifier, cwd, workspaceFile)
     if (ext === '.java') {
       const project = /^(.*)(?:^|\/)src\/(?:main|test)\/java\//i.exec(normSlash(relative(cwd, from)))
       const source = `src/main/java/${specifier}`
@@ -467,7 +384,7 @@ export async function localizeFailures(options: {
         if (!manifest || !await workspaceFile(manifest)) return []
         const [crate, ...segments] = specifier.split('/')
         if (!rustPackages.has(manifest)) {
-          const source = await readFile(manifest, { encoding: 'utf8', signal }).catch(() => '')
+          const source = (await scope.read(manifest, signal)) ?? ''
           const pkg = source.split(/^\[/m).find((part) => part.startsWith('package]'))
           rustPackages.set(manifest, /^name\s*=\s*["']([\w-]+)/m.exec(pkg ?? '')?.[1]?.replaceAll('-', '_'))
         }
@@ -492,6 +409,7 @@ export async function localizeFailures(options: {
   const allAssertions: FailingAssertionItem[] = []
   const fileErrorLines = new Map<string, number[]>()
   const compilerErrorFiles = new Set<string>()
+  const missingNameFiles = new Set<string>()
   const perFileAssertionCount = new Map<string, number>()
 
   for (const check of failingChecks) {
@@ -536,6 +454,7 @@ export async function localizeFailures(options: {
         for (const loc of c.locations) {
           const abs = await resolveDiagnostic(loc.file, check.command)
           if (!abs) continue
+          if (c.toolchain === 'ruff' && c.code === 'F821') missingNameFiles.add(abs)
           const arr = fileErrorLines.get(abs) ?? []
           if (loc.line !== undefined) arr.push(loc.line)
           fileErrorLines.set(abs, arr)
@@ -592,7 +511,7 @@ export async function localizeFailures(options: {
   // Explicit and discovered targets can use more slots while sharing the same total character budget.
   const explicitTargets = new Set<string>()
   const addTargetDirectory = async (dirAbs: string): Promise<void> => {
-    if (!await isPhysicalPath(cwd, physicalCwd, dirAbs).catch(() => false)) return
+    if (!await scope.directory(dirAbs)) return
     const queue = [dirAbs]
     let added = 0
     while (queue.length > 0 && added < MAX_EXPLICIT_IMPL_FILES && !signal?.aborted) {
@@ -604,9 +523,9 @@ export async function localizeFailures(options: {
         if (entry.name.startsWith('.')) continue
         const full = join(dir, entry.name)
         const rel = normSlash(relative(cwd, full))
-        if (!resolveInsideCwd(full, cwd) || SKIP_PATH_RE.test(`${rel}/`)) continue
+        if (!resolveInsideCwd(full, cwd)) continue
         if (entry.isDirectory()) {
-          if (await isPhysicalPath(cwd, physicalCwd, full).catch(() => false)) queue.push(full)
+          if (await scope.directory(full)) queue.push(full)
           continue
         }
         if (!entry.isFile() || (!options.allowEditTests && isTestFilePath(rel))) continue
@@ -625,7 +544,7 @@ export async function localizeFailures(options: {
       addImpl(abs, 1, 200, 'caller target file')
       explicitTargets.add(abs)
       callerTier1Abs.push(abs)
-    } else if (await stat(abs).then((s) => s.isDirectory(), () => false)) {
+    } else if (await scope.directory(abs)) {
       await addTargetDirectory(abs)
     }
   }
@@ -687,12 +606,9 @@ export async function localizeFailures(options: {
   for (const [testAbs, lines] of testFileLines) {
     if (signal?.aborted) break
     const rel = normSlash(relative(cwd, testAbs))
-    let text: string
-    try {
-      text = (await readFile(testAbs, { encoding: 'utf8', signal })).replace(/\r\n/g, '\n')
-    } catch {
-      continue
-    }
+    const raw = await scope.read(testAbs, signal)
+    if (raw === undefined) continue
+    const text = raw.replace(/\r\n/g, '\n')
 
     const splitLines = text.split('\n')
     let testContext: LocalizedSourceFile | undefined
@@ -724,13 +640,14 @@ export async function localizeFailures(options: {
         totalLines: splitLines.length,
         isComplete,
         content,
+        sourceDigest: sourceFingerprint(text),
         reason: `failing test assertions (${lines.length > 0 ? `L${[...new Set(lines)].slice(0, 4).join(',L')}` : 'suite failure'})`,
       }
       testContextFiles.push(testContext)
     }
 
     // 3a. Sibling implementation file (highest confidence Tier 1: `foo.test.ts` -> `foo.ts`)
-    const sibling = await findSiblingImplFile(testAbs, cwd)
+    const sibling = await findSiblingImplFile(testAbs, cwd, workspaceFile)
     if (sibling && await workspaceFile(sibling)) {
       addImpl(sibling, 1, 200, `sibling implementation of failing test ${rel}`, [], testAbs)
       tier1ImplPaths.push(sibling)
@@ -776,7 +693,7 @@ export async function localizeFailures(options: {
         .filter((binding) => binding.specifier === spec)
         .map((binding) => binding.original))
       if (importedNames.size === 0) continue
-      const entryText = await readFile(resolved, { encoding: 'utf8', signal }).catch(() => '')
+      const entryText = (await scope.read(resolved, signal)) ?? ''
       for (const binding of namedModuleBindings(entryText, 'export')) {
         if (!importedNames.has(binding.name)) continue
         for (const impl of await resolveImports(resolved, binding.specifier)) {
@@ -793,12 +710,9 @@ export async function localizeFailures(options: {
   const importRoots = [...new Set([...primaryImportRoots, ...(sharedSuite ? sharedTestImports : [])])].slice(0, 12)
   for (const implAbs of importRoots) {
     if (signal?.aborted) break
-    let text: string
-    try {
-      text = (await readFile(implAbs, { encoding: 'utf8', signal })).replace(/\r\n/g, '\n')
-    } catch {
-      continue
-    }
+    const raw = await scope.read(implAbs, signal)
+    if (raw === undefined) continue
+    const text = raw.replace(/\r\n/g, '\n')
     const implRel = normSlash(relative(cwd, implAbs))
     const thinBarrel = isThinBarrelFile(text)
     const barrelMeta = implCandidates.get(implAbs)
@@ -843,12 +757,9 @@ export async function localizeFailures(options: {
     seenRefKeys.add(key)
     const remaining = MAX_TOTAL_REFERENCE_CHARS - totalReferenceChars
     if (remaining <= 0) break
-    let text: string
-    try {
-      text = (await readFile(abs, { encoding: 'utf8', signal })).replace(/\r\n/g, '\n')
-    } catch {
-      continue
-    }
+    const raw = await scope.read(abs, signal)
+    if (raw === undefined) continue
+    const text = raw.replace(/\r\n/g, '\n')
     if (text.includes('\u0000')) continue
     const rel = normSlash(relative(cwd, abs))
     const lines = text.split('\n')
@@ -863,6 +774,7 @@ export async function localizeFailures(options: {
       totalLines: lines.length,
       isComplete,
       content,
+      sourceDigest: sourceFingerprint(text),
       reason: 'read-only verification/spec reference',
     })
   }
@@ -884,40 +796,9 @@ export async function localizeFailures(options: {
 
   const readNormalizedImplText = async (absPath: string): Promise<string | undefined> => {
     if (rawImplTextCache.has(absPath)) return rawImplTextCache.get(absPath) ?? undefined
-    try {
-      const text = (await readFile(absPath, { encoding: 'utf8', signal })).replace(/\r\n/g, '\n')
-      if (text.includes('\u0000')) {
-        rawImplTextCache.set(absPath, null)
-        return undefined
-      }
-      rawImplTextCache.set(absPath, text)
-      return text
-    } catch {
-      rawImplTextCache.set(absPath, null)
-      return undefined
-    }
-  }
-
-  /**
-   * Fair water-filling budget allocator: small files take only what they need so surplus budget
-   * flows to larger peers in the same tier instead of truncating files that fit together.
-   */
-  const allocateCharBudgets = (demands: readonly number[], totalBudget: number): number[] => {
-    const result = new Array<number>(demands.length).fill(0)
-    let remaining = Math.max(0, totalBudget)
-    const pending = demands
-      .map((demand, index) => ({ index, demand: Math.max(0, demand) }))
-      .sort((a, b) => a.demand - b.demand || a.index - b.index)
-
-    for (let i = 0; i < pending.length; i++) {
-      const slots = pending.length - i
-      const fairShare = Math.floor(remaining / slots)
-      const entry = pending[i]!
-      const grant = Math.min(entry.demand, fairShare)
-      result[entry.index] = grant
-      remaining -= grant
-    }
-    return result
+    const text = (await scope.read(absPath, signal))?.replace(/\r\n/g, '\n')
+    rawImplTextCache.set(absPath, text ?? null)
+    return text
   }
 
   const loadImplFile = async (
@@ -963,9 +844,11 @@ export async function localizeFailures(options: {
       }
     }
     const retry = expanded.has(absPath)
+    const importContext = missingNameFiles.has(absPath)
     const content = isComplete
       ? text
-      : fitWindowedExcerpt(lines, windowSeeds, retry ? 34 : IMPL_SNIPPET_RADIUS, retry ? 5 : 4, budget)
+      : fitWindowedExcerpt(lines, windowSeeds, importContext ? 10 : retry ? 34 : IMPL_SNIPPET_RADIUS,
+        retry ? 5 : 4, budget, importContext ? { includeHeaderLines: 48 } : undefined)
     if (content.length === 0) return undefined
 
     const loaded: LocalizedSourceFile = {
@@ -976,6 +859,7 @@ export async function localizeFailures(options: {
       isComplete,
       content,
       reason: meta.reason,
+      sourceDigest: sourceFingerprint(text),
     }
     loadedImplCache.set(cacheKey, loaded)
     return loaded

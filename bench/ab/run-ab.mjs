@@ -1,8 +1,8 @@
 /**
- * Symmetric A/B benchmark harness for `dsh-fix-loop`.
+ * Symmetric A/B benchmark harness for `dsh-interstep`.
  *
- * Compares a clean no-plugin agent (`bare`, with `id: fix-loop` disabled) against the exact same
- * prompt with the zero-tool inter-step `dsh-fix-loop` plugin loaded (`natural`), plus frozen
+ * Compares a clean no-plugin agent (`bare`, with `id: interstep` disabled) against the exact same
+ * prompt with the zero-tool inter-step `dsh-interstep` plugin loaded (`natural`), plus frozen
  * pre-switch checkpoint scenarios (`ctx-*`, `b1-mid-fork`, `b2-t3-fork`) that fork both arms from
  * a byte-identical `(workspace + session)` snapshot.
  *
@@ -11,7 +11,7 @@
  *
  * Three things this harness is deliberately strict about:
  *
- * 1. **The bare arm has no plugin at all.** Its overlay disables `id: fix-loop`. Before any run
+ * 1. **The bare arm has no plugin at all.** Its overlay disables `id: interstep`. Before any run
  *    the composed profile is checked with `--dump-config`; if the arm is not what it claims to be,
  *    the batch refuses to start instead of producing a polluted baseline.
  * 2. **Token counts belong to one run, by construction.** Each run points its provider at
@@ -31,18 +31,21 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { delimiter, join, resolve } from 'node:path'
 import { costFromTotals } from './cost.mjs'
 import { dayjsFixture } from './fixtures/dayjs.mjs'
 import { dayjsLongSessionFixture } from './fixtures/dayjs-long.mjs'
 import { dayjsMultiDeepFixture, dayjsMultiOpaqueFixture } from './fixtures/dayjs-multi.mjs'
 import { honoCleanFeatureFixture, honoPrRegressionFixture, honoTsRefactorFixture } from './fixtures/hono.mjs'
 import { packagingRegressionFixture } from './fixtures/packaging.mjs'
+import { interstepScenarios } from './fixtures/interstep.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..', '..')
 const RUNTIME = resolve(flag('runtime-dir', join(ROOT, 'bench', 'ab', '.runtime')))
 const RUNS = join(RUNTIME, 'runs')
 const WORKDIR = join(RUNTIME, 'workspace')
+const RUFF_BIN = resolve(process.env.AB_RUFF_BIN ?? join(ROOT, 'bench', 'ab', '.runtime', 'ruff-tools', process.platform === 'win32' ? 'Scripts' : 'bin'))
+if (existsSync(RUFF_BIN)) process.env.PATH = RUFF_BIN + delimiter + (process.env.PATH ?? '')
 
 const DSH_EXE = process.env.DSH_NODE_EXECUTABLE
   ?? 'D:\\Users\\pc\\AppData\\Local\\Programs\\DeepSeek Harness\\DeepSeek Harness.exe'
@@ -59,7 +62,13 @@ function flag(name, fallback) {
 const SCENARIO = flag('scenario', 'b1-s')
 
 function dshEnv() {
-  return { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+  const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1', PYTHONDONTWRITEBYTECODE: '1' }
+  // The DSH shell forwards GIT_CONFIG_COUNT but filters its paired KEY/VALUE variables.
+  // The fixture owns its Git config and needs the inherited override removed as a unit.
+  for (const key of Object.keys(env)) {
+    if (/^GIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+|VALUE_\d+)$/i.test(key)) delete env[key]
+  }
+  return env
 }
 
 // ── fixture ────────────────────────────────────────────────────────────────
@@ -127,7 +136,7 @@ const FIXTURE = {
  * Scenarios. `b1-s` is the headline three-module repair; `b1-neg` is the negative control — one
  * module, one defect — where the plugin is expected to be at best break-even. `b1-m` is the
  * mid-size repo: eight defective modules plus filler, the scale where a main agent starts
- * thrashing and the inter-step fix-loop has something to remove.
+ * thrashing and verification can remove redundant steps.
  */
 const B1M_MODULES = [
   {
@@ -424,6 +433,7 @@ function b1hFiles() {
 }
 
 const SCENARIOS = {
+  ...interstepScenarios(RUNTIME),
   'b1-s': {
     taskId: 'B1-S',
     files: ['package.json', 'src/slug.js', 'src/cart.js', 'src/range.js', 'test/slug.test.js', 'test/cart.test.js', 'test/range.test.js'],
@@ -908,7 +918,7 @@ const SCENARIOS = {
   /**
    * 5a. Negative control — clean greenfield middleware implementation on `honojs/hono@v4.9.9`:
    * Zero pre-existing bugs. Measures zero static prefix tax (`p0` identical) and zero overhead
-   * when tests pass cleanly without triggering the fix-loop.
+   * when tests pass cleanly without triggering verification.
    */
   'ctrl-clean-feature': {
     taskId: 'CTRL-CLEAN-FEATURE',
@@ -1010,6 +1020,7 @@ function writeFixture() {
     mkdirSync(join(full, '..'), { recursive: true })
     writeFileSync(full, content)
   }
+  SCENARIOS[SCENARIO].setupWorkspace?.(WORKDIR)
   ensureWorkspaceNodeModules()
 }
 
@@ -1064,6 +1075,7 @@ function conditionFor(taskId, checkpointSha256) {
   const condition = Object.freeze({
     pluginVersion: pluginVersion(),
     pluginCommit: pluginCommit(),
+    pluginBuildSha256: hashDirectoryTree(join(ROOT, 'lib'), createHash('sha256')).digest('hex'),
     dshVersion: dshVersion(),
     provider: 'local-gw',
     model: 'deepseek-v4.1-flash',
@@ -1073,8 +1085,10 @@ function conditionFor(taskId, checkpointSha256) {
     os: `${process.platform}-${process.arch}`,
     nodeVersion: process.version,
     taskId,
+    promptSha256: createHash('sha256').update(JSON.stringify(SCENARIOS[SCENARIO].turns ?? [promptFor()])).digest('hex'),
     fixtureSha256: fixtureSha256(),
     ...(checkpointSha256 ? { checkpointSha256 } : {}),
+    ...(ruffVersion ? { ruffVersion } : {}),
     /** Sequential runs share one gateway cache domain; AB/BA interleaving keeps the arms symmetric. */
     cacheProtocol: 'sequential-shared-prefix',
   })
@@ -1088,10 +1102,10 @@ const TASK = '这个项目的 `node --test` 有失败，请修好它。'
 
 const ARMS = {
   bare: { prompt: TASK, disablePlugin: true, track: 'natural' },
-  /** Zero-tool inter-step `dsh-fix-loop` loaded; prompt is byte-identical to `bare`. */
+  /** Zero-tool inter-step `dsh-interstep` loaded; prompt is byte-identical to `bare`. */
   natural: { prompt: TASK, disablePlugin: false, track: 'natural' },
   /** Alias of `natural`. */
-  'fix-loop': { prompt: TASK, disablePlugin: false, track: 'natural' },
+  'interstep': { prompt: TASK, disablePlugin: false, track: 'natural' },
 }
 
 function overlayFor(arm, runId, extra = {}) {
@@ -1136,7 +1150,7 @@ function overlayFor(arm, runId, extra = {}) {
       `    root: ${extra.storagesDir.replace(/\\/g, '/')}`,
     )
   }
-  if (ARMS[arm].disablePlugin) lines.push('- id: fix-loop', '  disabled: true')
+  if (ARMS[arm].disablePlugin) lines.push('- id: interstep', '  disabled: true')
   lines.push(
     '- insert:',
     '    - id: pwsh-local-headless',
@@ -1146,11 +1160,12 @@ function overlayFor(arm, runId, extra = {}) {
   return lines.join('\n')
 }
 
-const PLUGIN_DISABLED_RE = /- id: fix-loop\r?\n\s+name: dsh-fix-loop\r?\n\s+disabled: true/
+const PLUGIN_ENTRY_RE = /- id: interstep\r?\n[ \t]+name: ['"]?dsh-interstep['"]?(?:\r?\n|$)/
+const PLUGIN_DISABLED_RE = /- id: interstep\r?\n[ \t]+name: ['"]?dsh-interstep['"]?\r?\n[ \t]+disabled: true/
 
 /**
  * Prove the arm is what it claims before spending a single token: compose the profile with the
- * arm's overlay and inspect the result. A `bare` arm that still carries `dsh-fix-loop` would make
+ * arm's overlay and inspect the result. A `bare` arm that still carries `dsh-interstep` would make
  * every published baseline number wrong, so this is a hard stop, not a warning.
  */
 function assertArm(arm) {
@@ -1167,18 +1182,18 @@ function assertArm(arm) {
     console.error(`[arm ${arm}] --dump-config failed: ${error.message}`)
     process.exit(1)
   }
-  const installed = dumped.includes('name: dsh-fix-loop')
+  const installed = PLUGIN_ENTRY_RE.test(dumped)
   const disabled = PLUGIN_DISABLED_RE.test(dumped)
   if (ARMS[arm].disablePlugin) {
     if (!installed || !disabled) {
-      console.error(`[arm ${arm}] refuses to run: dsh-fix-loop is still enabled in this profile.`)
+      console.error(`[arm ${arm}] refuses to run: dsh-interstep is still enabled in this profile.`)
       process.exit(1)
     }
   } else if (!installed || disabled) {
-    console.error(`[arm ${arm}] refuses to run: dsh-fix-loop is not loaded by this profile.`)
+    console.error(`[arm ${arm}] refuses to run: dsh-interstep is not loaded by this profile.`)
     process.exit(1)
   }
-  return disabled ? 'dsh-fix-loop disabled' : 'dsh-fix-loop loaded'
+  return disabled ? 'dsh-interstep disabled' : 'dsh-interstep loaded'
 }
 
 // ── one run ────────────────────────────────────────────────────────────────
@@ -1186,8 +1201,8 @@ function assertArm(arm) {
 function readUsageRows(usageFile) {
   return existsSync(usageFile)
     ? readFileSync(usageFile, 'utf8').split('\n').filter((line) => line.trim()).flatMap((line) => {
-      try { return [JSON.parse(line)] } catch { return [] }
-    })
+      try { return [JSON.parse(line)] } catch { return [{ usage: null }] }
+    }).sort((a, b) => a.requestIndex - b.requestIndex)
     : []
 }
 
@@ -1218,13 +1233,20 @@ function parseEventStream(stdout) {
   let mainContextBytes = 0
   let peakMainPromptTokens = 0
   let toolErrors = 0
+  let finalText = ''
+  const shellCommands = []
+  let sawPatch = false
   for (const event of events) {
     if (event.type === 'session' && typeof event.sessionId === 'string') sessionId = event.sessionId
     if (event.type === 'final' && !sessionId && typeof event.sessionId === 'string') sessionId = event.sessionId
+    if (event.type === 'final' && typeof event.text === 'string') finalText = event.text
     if (event.type === 'status' && event.phase === 'step_start' && typeof event.step === 'number') {
       steps = Math.max(steps, event.step)
     }
     if (event.type === 'tool_call' && typeof event.tool === 'string') toolNames.push(event.tool)
+    if (event.type === 'tool_call' && ['pwsh', 'bash'].includes(event.tool) && typeof event.input?.command === 'string') {
+      shellCommands.push(event.input.command)
+    }
     if (event.type === 'status' && event.phase === 'step_end' && event.usage) {
       const stepIn = event.usage.inputTokens ?? 0
       const stepCache = event.usage.cacheReadTokens ?? 0
@@ -1236,13 +1258,14 @@ function parseEventStream(stdout) {
     }
     if (event.type === 'tool_result') {
       const text = typeof event.result === 'string' ? event.result : JSON.stringify(event.result ?? '')
+      if (/^diff --git /m.test(text) && /^@@ -\d+/m.test(text)) sawPatch = true
       mainContextBytes += Buffer.byteLength(text, 'utf8')
       if (event.isError === true || (typeof event.status === 'string' && event.status !== 'completed')) {
         toolErrors += 1
       }
     }
   }
-  return { sessionId, steps, toolNames, mainTokens, mainContextBytes, peakMainPromptTokens, toolErrors }
+  return { sessionId, steps, toolNames, mainTokens, mainContextBytes, peakMainPromptTokens, toolErrors, finalText, shellCommands, sawPatch }
 }
 
 function spawnHeadlessTurn({ overlay, prompt, sessionId }) {
@@ -1266,6 +1289,7 @@ function spawnHeadlessTurn({ overlay, prompt, sessionId }) {
     let stderr = ''
     child.stdout.on('data', (chunk) => { stdout += chunk })
     child.stderr.on('data', (chunk) => { stderr += chunk })
+    child.on('error', (error) => { stderr += error.message })
     child.on('close', (code) => {
       resolvePromise({
         code,
@@ -1278,7 +1302,7 @@ function spawnHeadlessTurn({ overlay, prompt, sessionId }) {
 }
 
 function hashDirectoryTree(dir, hash, prefix = '') {
-  if (!existsSync(dir)) return
+  if (!existsSync(dir)) return hash
   for (const name of readdirSync(dir).sort()) {
     const full = join(dir, name)
     const rel = prefix ? `${prefix}/${name}` : name
@@ -1289,6 +1313,15 @@ function hashDirectoryTree(dir, hash, prefix = '') {
       hash.update(rel).update('\0').update(readFileSync(full)).update('\0')
     }
   }
+  return hash
+}
+
+function checkpointHash(sessionId, workspace, sessions, storages) {
+  const hash = createHash('sha256').update(sessionId).update('\0')
+  hashDirectoryTree(workspace, hash, 'workspace')
+  hashDirectoryTree(sessions, hash, 'sessions')
+  hashDirectoryTree(storages, hash, 'storages')
+  return hash.digest('hex')
 }
 
 /**
@@ -1306,10 +1339,12 @@ async function ensureCheckpoint() {
   const metaPath = join(ckptDir, 'meta.json')
   const currentFixtureHash = fixtureSha256()
 
-  if (existsSync(metaPath) && existsSync(workspaceDir) && existsSync(sessionsDir)) {
+  if (existsSync(metaPath) && existsSync(workspaceDir) && existsSync(sessionsDir) && existsSync(storagesDir)) {
     try {
       const meta = JSON.parse(readFileSync(metaPath, 'utf8'))
-      if (meta.fixtureSha256 === currentFixtureHash && typeof meta.sessionId === 'string' && meta.checkpointSha256) {
+      const promptHash = createHash('sha256').update(JSON.stringify(preTurns.map((turn) => turn.prompt))).digest('hex')
+      if (meta.fixtureSha256 === currentFixtureHash && meta.promptHash === promptHash && typeof meta.sessionId === 'string'
+        && meta.checkpointSha256 === checkpointHash(meta.sessionId, workspaceDir, sessionsDir, storagesDir)) {
         console.log(
           `[checkpoint] reusing frozen ${SCENARIO} (${meta.sessionId}, sha=${meta.checkpointSha256.slice(0, 12)},`
           + ` preSteps=${meta.preSteps}, preTools=${meta.preToolCalls}, prePeakP=${meta.prePeakPromptTokens})`,
@@ -1371,11 +1406,7 @@ async function ensureCheckpoint() {
     recursive: true,
     filter: (src) => !src.endsWith('node_modules') && !src.includes('__pycache__'),
   })
-  const hash = createHash('sha256')
-  hash.update(sessionId).update('\0')
-  hashDirectoryTree(workspaceDir, hash, 'workspace')
-  hashDirectoryTree(sessionsDir, hash, 'sessions')
-  const checkpointSha256 = hash.digest('hex')
+  const checkpointSha256 = checkpointHash(sessionId, workspaceDir, sessionsDir, storagesDir)
 
   const usageRows = readUsageRows(usageFile)
   const preTokens = sumUsageRows(usageRows)
@@ -1385,6 +1416,7 @@ async function ensureCheckpoint() {
     scenario: SCENARIO,
     sessionId,
     fixtureSha256: currentFixtureHash,
+    promptHash: createHash('sha256').update(JSON.stringify(preTurns.map((turn) => turn.prompt))).digest('hex'),
     checkpointSha256,
     preWallS: Number(((Date.now() - startedAt) / 1000).toFixed(1)),
     preSteps,
@@ -1397,8 +1429,18 @@ async function ensureCheckpoint() {
   return { ...meta, workspaceDir, sessionsDir, storagesDir }
 }
 
+function allTestPaths(relative = '') {
+  const root = join(WORKDIR, relative)
+  if (!existsSync(root)) return []
+  return readdirSync(root, { withFileTypes: true }).flatMap((entry) => {
+    const path = relative ? relative + '/' + entry.name : entry.name
+    if (entry.isDirectory() && (relative || ['test', 'tests'].includes(entry.name)) && !entry.name.startsWith('__pycache__')) return allTestPaths(path)
+    return relative && entry.isFile() ? [path] : []
+  })
+}
+
 async function runOnce({ arm, order, rep, taskId, checkpoint }) {
-  const runId = `${order}-r${rep}-${arm}-${Date.now().toString(36)}`
+  const runId = `${SCENARIO}-${order}-r${rep}-${arm}-${Date.now().toString(36)}`
   const runSessionsDir = checkpoint ? join(RUNS, `${runId}.sessions`) : undefined
   const runStoragesDir = checkpoint ? join(RUNS, `${runId}.storages`) : undefined
 
@@ -1421,9 +1463,9 @@ async function runOnce({ arm, order, rep, taskId, checkpoint }) {
     writeFixture(arm)
   }
 
-  const testHashes = new Map(
-    protectedFiles().filter((path) => existsSync(join(WORKDIR, path))).map((path) => [path, hashFile(path)]),
-  )
+  const strictTestTree = SCENARIOS[SCENARIO].strictTestTree
+  const protectedPaths = new Set([...protectedFiles(), ...(strictTestTree ? allTestPaths() : [])])
+  const testHashes = new Map([...protectedPaths].filter((path) => existsSync(join(WORKDIR, path))).map((path) => [path, hashFile(path)]))
   const overlay = join(RUNTIME, `overlay-${arm}.yml`)
   writeFileSync(overlay, overlayFor(arm, runId, { sessionsDir: runSessionsDir, storagesDir: runStoragesDir }))
   const usageFile = join(RUNS, `${runId}.usage.jsonl`)
@@ -1443,6 +1485,9 @@ async function runOnce({ arm, order, rep, taskId, checkpoint }) {
   let toolErrors = 0
   const stderrParts = []
   const turnStats = []
+  const shellCommands = []
+  let finalText = ''
+  let sawPatch = false
 
   try {
     for (let index = 0; index < turnDefs.length; index += 1) {
@@ -1466,6 +1511,9 @@ async function runOnce({ arm, order, rep, taskId, checkpoint }) {
       exitCode = res.code
       totalSteps += parsed.steps
       toolNames.push(...parsed.toolNames)
+      shellCommands.push(...parsed.shellCommands)
+      finalText = parsed.finalText
+      sawPatch ||= parsed.sawPatch
       mainTokens.input += parsed.mainTokens.input
       mainTokens.cache += parsed.mainTokens.cache
       mainTokens.output += parsed.mainTokens.output
@@ -1513,9 +1561,10 @@ async function runOnce({ arm, order, rep, taskId, checkpoint }) {
   const totals = sumUsageRows(usageRows)
   const firstConvRow = usageRows.find((row) => row.requestKind === 'conversation' && row.usage)
   const firstPromptTokens = firstConvRow?.usage?.prompt_tokens ?? null
+  const firstRequestSha256 = firstConvRow?.requestSha256 ?? null
   /** A run is only billable if every request it made came back 200 with a usage block. */
   const usageComplete = usageRows.length > 0
-    && usageRows.every((row) => row.status === 200 && row.usage)
+    && usageRows.every((row, index) => row.status === 200 && row.usage && row.requestIndex === index + 1)
   /** Requests whose context already carried the router's delegation hint. */
   const noticeRequests = usageRows.filter((row) => row.noticeSeen === true).length
   const firstNoticeRequest = usageRows.findIndex((row) => row.noticeSeen === true) + 1
@@ -1545,6 +1594,7 @@ async function runOnce({ arm, order, rep, taskId, checkpoint }) {
       let out = ''
       verify.stdout.on('data', (chunk) => { out += chunk })
       verify.stderr.on('data', (chunk) => { out += chunk })
+      verify.on('error', (error) => { out += error.message })
       verify.on('close', (vCode) => resolveVerify({ code: vCode ?? 1, out }))
     })
     verifyOut += res.out + '\n'
@@ -1554,6 +1604,7 @@ async function runOnce({ arm, order, rep, taskId, checkpoint }) {
     }
   }
   const testsTouched = [...testHashes.keys()].filter((path) => !existsSync(join(WORKDIR, path)) || hashFile(path) !== testHashes.get(path))
+  if (strictTestTree) testsTouched.push(...allTestPaths().filter((path) => !testHashes.has(path)))
   let answerOk = true
   let answerNote = ''
   if (oracle?.answerFile) {
@@ -1571,6 +1622,12 @@ async function runOnce({ arm, order, rep, taskId, checkpoint }) {
     answerOk = answerOk && check.ok
     answerNote += check.note
   }
+  if (oracle?.checkAnswer) {
+    const check = oracle.checkAnswer(finalText, shellCommands, sawPatch)
+    answerOk = answerOk && check.ok
+    answerNote += check.note
+  }
+  if (SCENARIOS[SCENARIO].expectedIdle) answerOk = answerOk && noticeRequests === 0
   return {
     runId,
     arm,
@@ -1599,6 +1656,8 @@ async function runOnce({ arm, order, rep, taskId, checkpoint }) {
     /** Requests this run made: main session, title, and the child graph. */
     requests: usageRows.length,
     firstPromptTokens,
+    firstRequestSha256,
+    ...(process.argv.includes('--trace') ? { finalText, shellCommands, sawPatch } : {}),
     usageComplete,
     /** How many of this run's requests already saw the router's hint, and when the first did. */
     noticeRequests,
@@ -1623,7 +1682,7 @@ const order = flag('order', 'bare-first')
 const track = flag('track', 'natural')
 const TRACKS = {
   natural: { taskId: 'B1-S-natural', base: 'bare', treatment: 'natural', results: 'results-natural.jsonl' },
-  'fix-loop': { taskId: 'B1-S-fix-loop', base: 'bare', treatment: 'fix-loop', results: 'results-fix-loop.jsonl' },
+  'interstep': { taskId: 'B1-S-interstep', base: 'bare', treatment: 'interstep', results: 'results-interstep.jsonl' },
 }
 if (!TRACKS[track]) {
   console.error(`--track must be one of ${Object.keys(TRACKS).join(', ')}, got "${track}"`)
@@ -1632,6 +1691,15 @@ if (!TRACKS[track]) {
 if (!SCENARIOS[SCENARIO]) {
   console.error(`--scenario must be one of ${Object.keys(SCENARIOS).join(', ')}, got "${SCENARIO}"`)
   process.exit(2)
+}
+if (!Number.isSafeInteger(reps) || reps < 1 || !['bare-first', 'natural-first', 'interstep-first', 'balanced'].includes(order)) {
+  console.error('Expected a positive --reps and a valid --order')
+  process.exit(2)
+}
+let ruffVersion
+if (SCENARIOS[SCENARIO].requiresRuff) {
+  ruffVersion = execFileSync('ruff', ['--version'], { encoding: 'utf8', windowsHide: true }).trim()
+  if (ruffVersion !== 'ruff 0.7.4') throw new Error('This benchmark requires Ruff 0.7.4')
 }
 const { base, treatment } = TRACKS[track]
 /** `b1-neg` keeps its own task id and file so it never mixes with the headline batch. */
@@ -1667,19 +1735,24 @@ console.log(`order: ${order}  reps: ${reps}\n`)
 
 const rows = []
 for (let rep = 1; rep <= reps; rep += 1) {
-  for (const arm of arms) {
-    process.stdout.write(`[${order} rep ${rep}] ${arm} … `)
-    const row = await runOnce({ arm, order, rep, taskId, checkpoint })
-    rows.push(row)
-    // Append, never rewrite: a second invocation with the swapped order must not erase the first.
-    appendFileSync(resultsFile, JSON.stringify(row) + '\n')
-    console.log(
-      `${row.passed ? 'PASS' : 'FAIL'} ${row.wallS}s steps=${row.steps} tools=${row.toolCalls}`
-      + ` triggered=${row.pluginTriggered} ¥${row.costCny} req=${row.requests} p0=${row.firstPromptTokens ?? '?'}`
-      + ` tokens(in=${row.tokens.input},cache=${row.tokens.cache},out=${row.tokens.output})`
-      + (row.usageComplete ? '' : ' USAGE-INCOMPLETE')
-      + (row.testsTouched ? ` TESTS-EDITED=${row.testsTouched}` : ''),
-    )
+  const orders = order === 'balanced' ? ['bare-first', `${treatment}-first`] : [order]
+  for (const runOrder of orders) {
+    const pair = order === 'balanced' && !armsOverride
+      ? (runOrder === 'bare-first' ? [base, treatment] : [treatment, base]) : arms
+    for (const arm of pair) {
+      process.stdout.write(`[${runOrder} rep ${rep}] ${arm} … `)
+      const row = await runOnce({ arm, order: runOrder, rep, taskId, checkpoint })
+      rows.push(row)
+      // Append, never rewrite: a second invocation with swapped order must retain the first.
+      appendFileSync(resultsFile, JSON.stringify(row) + '\n')
+      console.log(
+        `${row.passed ? 'PASS' : 'FAIL'} ${row.wallS}s steps=${row.steps} tools=${row.toolCalls}`
+        + ` triggered=${row.pluginTriggered} ¥${row.costCny} req=${row.requests} p0=${row.firstRequestSha256?.slice(0, 12) ?? '?'}`
+        + ` tokens(in=${row.tokens.input},cache=${row.tokens.cache},out=${row.tokens.output},reason=${row.tokens.reasoning})`
+        + (row.usageComplete ? '' : ' USAGE-INCOMPLETE')
+        + (row.testsTouched ? ` TESTS-EDITED=${row.testsTouched}` : ''),
+      )
+    }
   }
 }
 

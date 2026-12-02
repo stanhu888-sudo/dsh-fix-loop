@@ -247,3 +247,29 @@ describe('parseAndClusterErrors (multi-toolchain)', () => {
     expect(parsed.clusters[0]?.locations[0]).toEqual({ file: 'src/native.zig', line: 104, column: 9 })
   })
 })
+
+it.each([
+  ['ruff', 'src/model.py:11:2: F821 Undefined name model', 'src/model.py', 11],
+  ['ruff', 'F821 Undefined name model\n --> src/model.py:12:2', 'src/model.py', 12],
+  ['ruff', 'Would reformat: src/model.py', 'src/model.py', undefined],
+  ['python-type', 'src/model.py:5: error: Bad type [arg-type]', 'src/model.py', 5],
+  ['python-type', String.raw`  C:\work tree\src\model.py:7:5 - error: Bad type (reportReturnType)`, String.raw`C:\work tree\src\model.py`, 7],
+  ['biome', 'src/model.ts:6:8 lint/style/useConst ━━━━━━━━━━━━━\n  × Use const.', 'src/model.ts', 6],
+  ['go', 'src/model.go:11:2: unchecked error (errcheck)', 'src/model.go', 11],
+  ['rust', 'error: this operation has no effect\n --> src/lib.rs:7:4\n = note: -D clippy::identity_op', 'src/lib.rs', 7],
+  ['bundle', 'src/main.ts:1:6: ERROR: Unexpected identifier', 'src/main.ts', 1],
+  ['bundle', 'ERROR in ./src/index.ts 4:0-36\nModule not found: cannot resolve import', './src/index.ts', 4],
+  ['bundle', '[vite]: Rollup failed to resolve import "./x" from "/work/src/main.ts".', '/work/src/main.ts', undefined],
+  ['iac', '│ Error: Unsupported argument\n│   on main.tf line 3, in resource "resource":', 'main.tf', 3],
+  ['iac', 'Error: template: chart/templates/app.yaml:7:9: executing template failed', 'chart/templates/app.yaml', 7],
+  ['iac', 'Dockerfile:9\n-----\nERROR: failed to solve: file missing', 'Dockerfile', 9],
+  ['schema', '[1] openapi.yaml:6:4 at #/info\nMissing title', 'openapi.yaml', 6],
+  ['semgrep', '{"results":[{"path":"app.py","start":{"line":4,"col":2},"check_id":"local.rule","extra":{"message":"Unsafe configuration"}}]}', 'app.py', 4],
+  ['iac', '{"diagnostics":[{"severity":"error","summary":"Invalid attribute","range":{"filename":"main.tf","start":{"line":7,"column":5}}}]}', 'main.tf', 7],
+] as const)('extracts %s diagnostic locations from %s', (toolchain, output, file, line) => {
+  const parsed = parseAndClusterErrors(cleanBuildLog(output).cleaned)
+  expect(parsed.clusters).toContainEqual(expect.objectContaining({
+    toolchain,
+    locations: expect.arrayContaining([expect.objectContaining({ file, line })]),
+  }))
+})

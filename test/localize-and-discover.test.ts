@@ -2,20 +2,20 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { runChecksSequentially } from '../src/graphs/fix-loop/checks.js'
+import { runChecksSequentially } from '../src/graphs/verify-loop/checks.js'
 import {
   detectNonCodeEnvironmentFailure,
   discoverTargetScope,
   expandDeepContext,
   extractLocalCheckScripts,
-} from '../src/graphs/fix-loop/discover.js'
-import { localizeFailures } from '../src/graphs/fix-loop/localize.js'
-import type { CheckCommandResult } from '../src/graphs/fix-loop/types.js'
+} from '../src/graphs/verify-loop/discover.js'
+import { localizeFailures } from '../src/graphs/verify-loop/localize.js'
+import type { CheckCommandResult } from '../src/graphs/verify-loop/types.js'
 
 const tempDirs: string[] = []
 
 async function makeTempProject(files: Record<string, string>): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-fix-loop-loc-'))
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-interstep-loc-'))
   tempDirs.push(dir)
   for (const [rel, content] of Object.entries(files)) {
     const abs = join(dir, rel)

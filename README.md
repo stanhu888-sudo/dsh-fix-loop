@@ -1,66 +1,85 @@
-# dsh-fix-loop
+# dsh-interstep
 
-DeepSeek Harness (DSH) 的单会话自动修复插件。
-
-测试或类型检查失败时，把“补齐缺失源码”和“改完自动重跑验证”收进轮间，省掉反复 `read` 和手动复测的回合。不注册额外工具，也不改 system prompt，未触发时零开销。
-
-```text
-无插件 bare（hono PR 回归，中位 8 步 / 43.5s / ¥0.03268）
-  pnpm test 失败 -> read 缺失文件 -> edit×6 -> 手动重跑 pnpm test -> typecheck -> 回复
-
-启用 dsh-fix-loop（同冻结快照，中位 5 步 / 35.4s / ¥0.02216）
-  pnpm test 失败 -> [轮间补齐未读源码] -> 并行 edit×6 -> [轮间复跑 pnpm test PASS] -> typecheck -> 回复
-```
+DeepSeek Harness（DSH）的会话内嵌工作流插件。它在一批工具调用完成后补齐缺失的源码上下文，或用原 DSH Shell 复跑检查。定位、去重和复跑都在同一会话完成。
 
 ## 安装
 
-环境要求：Node `>= 20.12.0`，DSH `>= 0.2.2-rc.5`，无运行时依赖。
+需要 Node ≥ 20.12、DSH ≥ 0.2.2-rc.5。
 
 ```bash
 pnpm install
 pnpm run build
-dsh plugin --profile <your-profile> add /绝对路径/dsh-fix-loop
+dsh plugin --profile <profile> add /absolute/path/to/dsh-interstep
 ```
 
-安装后正常让 Agent 跑测试、修报错即可，无需额外命令或提示词。
+## 工作流
 
-## 实测效果
+- **`verify-loop`** 在测试、类型检查、lint、构建、安全扫描或 IaC 校验失败后启动。它锁定原命令，在编辑落盘后用原 Shell、目录、执行选项和沙箱复跑。失败数无进展时展开一次两跳上下文。
+- **`diff-review`** 从 `git diff`、`git show`、`git log -p` 或 `gh pr diff` 的实质补丁补齐改动文件、调用方、接口和测试，核对补丁目标侧与本地文件。每次最多 6 个文件、12,000 字符。超出 20 个文件或输出已截断时，最多补 3 个改动文件。只读审阅仅补上下文。
+- **项目规则** 可按原生 Shell 命令和退出状态补齐文档、报错或 diff 上下文，并按配置复跑原检查。
 
-环境：DSH `0.2.2-rc.5`、`deepseek-v4.1-flash` (`low`)、Windows、提交 `b5f32ea`。每组对称运行 `n=6`（共 72 次），全部通过独立验收且 0 次改动测试文件；中段场景从同一冻结 `(workspace + session)` 快照分叉。
+活动闭环优先处理当前批次。空闲时按优先级取一个匹配项，默认项目规则 200、`verify-loop` 100、`diff-review` 10，同优先级按 ID 排序。`turn/end` 清理活动状态和计数。整文件优先，经磁盘核对的已读源码和窗口会跳过。自动注入受工作区物理路径、敏感文件和字符预算限制。
 
-| 场景 | 仓库 / 工具链 | 触发 | 费用中位（bare → 插件） | 用时中位（bare → 插件） | 步数中位 |
-| :--- | :--- | :---: | :--- | :--- | :--- |
-| **`pr-mid-regression`**（PR 中段，2/5 已读） | `hono@v4.9.9` (`vitest`+`tsc`) | 6/6 | `¥0.03268 → ¥0.02216`（`-32.2%`） | `43.5s → 35.4s`（`-18.5%`） | `8 → 5` |
-| **`py-packaging`**（冷启动，5 模块回归） | `packaging@24.2` (`unittest`) | 6/6 | `¥0.05780 → ¥0.04151`（`-28.2%`） | `67.7s → 36.0s`（`-46.8%`） | `19 → 9.5` |
-| **`ctrl-already-read`**（46.5K，100% 已读） | `packaging@24.2` (`unittest`) | 6/6 | `¥0.03779 → ¥0.02967`（`-21.5%`） | `44.0s → 33.8s`（`-23.2%`） | `9.5 → 6` |
-| **`b2-t3-fork`**（31.1K 重上下文回归） | `dayjs` (`node --test`) | 5/6 | `¥0.02198 → ¥0.01865`（`-15.2%`） | `21.3s → 19.9s`（`-6.1%`） | `6 → 4` |
-| **`ts-refactor`**（跨 8 文件签名迁移） | `hono@v4.9.9` (`tsc`+`vitest`) | 6/6 | `¥0.03030 → ¥0.03020`（`-0.3%`） | `44.2s → 43.8s`（`-0.9%`） | `11 → 7` |
-| **`ctrl-clean-feature`**（零缺陷新功能） | `hono@v4.9.9` (`tsc`+`vitest`) | 0/6 | `¥0.02767 → ¥0.01653`（未触发） | `23.4s → 24.6s`（`+5.4%`） | `6 → 6` |
-
-多文件逻辑排错里费用降 `15%–32%`、用时降 `6%–47%`；机械式 `grep` 替换（`ts-refactor`）费用与用时基本打平；零缺陷新功能 0 触发且首轮 `p0` 一致（`6284 / 6284`）。
-
-## 机制简述
-
-挂在 DSH 的 `tools/result`、`agent/pre-step`、`session/event` 三个钩子上：
-
-1. **补齐缺失源码**：验证命令失败后，静态定位报错关联文件并跳过会话里已读且未改的内容，同步 `fs/observed` 让 Agent 直接并行 `edit`。
-2. **改后自动复测**：编辑完成后，沿用原 DSH shell、目录与沙箱重跑同一条检查；通过直接交回 PASS 回执，未过只补剩余报错（无进展时展开 2-hop 依赖）。
-3. **安全约束**：仅处理工作区内的非测试文件与单条独立检查命令；只读提示、环境错误、达到上限或本轮结束时自动退出。
+插件注册三个 DSH 钩子，增加 0 个工具、0 个模型调用、0 个运行时依赖。首个模型请求保持字节一致。
 
 ### 配置项
 
 | 字段 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `enabled` | `true` | 是否启用轮间修复闭环 |
-| `checkTimeoutMs` | `60000` | 单次自动复测超时时间（ms，下限 5000） |
-| `maxAutoVerifyCycles` | `5` | 单轮用户请求内连续自动复测的次数上限（范围 1..10） |
+| `enabled` | `true` | 启用工作流 |
+| `checkTimeoutMs` | `60000` | 单次自动检查超时，单位 ms，范围 5000–2147483647 |
+| `maxAutoVerifyCycles` | `5` | 单轮改后自动复跑总上限，范围 1–10 |
+| `allowWorkspaceReplay` | `false` | 在用户级插件配置中启用工作区规则的改后复跑 |
+| `workflows` | `[]` | 用户级工作流规则，同 ID 覆盖工作区规则 |
 
 ---
+
+在工作区根目录创建 `.dsh-interstep.json`，或把同样的 `workflows` 数组写入插件配置。
+
+```json
+{
+  "workflows": [{
+    "id": "schema-check",
+    "trigger": { "prefix": "pnpm run schema:check", "exit": "non-zero" },
+    "preload": { "files": ["docs/schema.md"], "autoLocate": "errors" },
+    "afterEdit": "replay-trigger",
+    "maxCycles": 2
+  }]
+}
+```
+
+命令前缀按参数边界匹配。`exit` 支持 `zero` 和 `non-zero`，`autoLocate` 支持 `errors` 和 `diff`。规则默认启用、优先级 200，`maxCycles` 默认 2，受单轮总上限约束。省略 `afterEdit` 即仅补上下文。`replay-trigger` 只复跑 Agent 已完成的独立检查，支持内置检查命令、工作区内的 Node/Python 脚本及包管理器校验脚本。工作区规则的复跑还需要上表的用户级开关。
+
+## 实测
+
+Windows、DSH 0.2.2-rc.5、`deepseek-v4.1-flash`（`low`）。同一构建在四组场景中各做六对正反顺序 A/B。48 次独立验收全部通过，24 对 `p0` 原始字节一致，测试文件改动为 0。
+
+| 场景 | 启用臂触发 | 费用中位数 | 用时中位数 |
+| :--- | :---: | :--- | :--- |
+| Packaging 真实变更审阅 | 6/6 | ¥0.03476 → ¥0.03058 | 39.0s → 39.5s |
+| Ruff 导入修复，允许后续验证 | 6/6 | ¥0.01248 → ¥0.01479 | 26.4s → 32.8s |
+| Ruff 导入修复，仅用 Ruff 验证 | 6/6 | ¥0.00879 → ¥0.00881 | 17.1s → 15.8s |
+| 干净校验与代码说明 | 0/6 | ¥0.00741 → ¥0.00796 | 13.6s → 13.9s |
+
+审阅使用 Packaging 提交 `cf2cbe2` 的官方父子快照。收紧符号定位后，首批工具结果之后的额外输入从约 3,125 降到 1,002 token。Ruff 单一 `F821` 场景先沿用定位明确的诊断，编辑后自动复跑，仍失败时再补源码。允许后续验证的任务中，额外 Python 检查占用了较多步骤。 [Packaging 提交](https://github.com/pypa/packaging/commit/cf2cbe2aec28f87c6228a6fb136c27931c9af407)
 
 ## 开发与评测
 
 ```bash
-pnpm run typecheck && pnpm test && pnpm run build && pnpm run verify:package
+pnpm run typecheck
+pnpm test
+pnpm run build
+pnpm run verify:package
 ```
 
-复现基准：先运行 `node bench/ab/fetch-repos.mjs`，再参考 [bench/ab/run-ab.mjs](bench/ab/run-ab.mjs)。
+受控评测使用已链接本插件的 `headless` 配置、本地模型网关及 Ruff 0.7.4。`--order balanced --reps 3` 按两种顺序各跑三对。代理保留逐请求的用量与原始请求哈希，`--strict` 核验冻结检查点、字节一致的 `p0`、独立验收及测试文件完整性。
+
+```bash
+node bench/ab/fetch-repos.mjs --review-only
+node bench/ab/proxy.mjs --port 8799 --log-dir bench/ab/.runtime/runs
+# 在另一终端运行。其余场景为 packaging-ruff、packaging-ruff-focused、ctrl-workflow-idle。
+node bench/ab/run-ab.mjs --scenario packaging-diff-review --order balanced --reps 3
+node bench/ab/summarize.mjs --results results-packaging-diff-review.jsonl --strict
+```
+
+原测试修复闭环在提交 `b5f32ea` 的六组正反顺序 A/B 中共运行 72 次。Hono PR 回归的费用中位数为 ¥0.03268 → ¥0.02216，用时中位数为 43.5s → 35.4s。详见 [A/B 脚本](bench/ab/run-ab.mjs)。

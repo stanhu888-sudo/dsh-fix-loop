@@ -1,7 +1,7 @@
 {
-  "name": "dsh-fix-loop",
+  "name": "dsh-interstep",
   "version": "0.1.0",
-  "description": "Zero-dependency, zero-tool inter-step fix-loop plugin for DeepSeek Harness (DSH): 0-LLM localization, DSH fs/observed sync, and automatic post-edit verification inside one shared conversation and KV Cache.",
+  "description": "In-session verification, diff review, and project workflows for DeepSeek Harness.",
   "license": "MIT",
   "type": "module",
   "main": "lib/index.js",
@@ -25,8 +25,9 @@
     "deepseek-harness",
     "cordis",
     "agent",
-    "fix-loop",
-    "self-healing"
+    "verification",
+    "code-review",
+    "workflow"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",

@@ -1,158 +1,10 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
-import { Context } from '@deepseek-ai/cordis'
-import type { Message, ToolCallId, UserMessage } from '@deepseek-ai/dsh-llm'
+import type { Message } from '@deepseek-ai/dsh-llm'
 import { createUserMessage } from '@deepseek-ai/dsh-llm/message'
-import type { ToolBatchInput, ToolBatchResult, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { apply, matchSessionKnownSources, runChecksSequentially } from '../src/index.js'
-
-const tempDirs: string[] = []
-
-async function makeTempWorkspace(files: Record<string, string>): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-fix-loop-e2e-'))
-  tempDirs.push(dir)
-  for (const [rel, content] of Object.entries(files)) {
-    const abs = join(dir, rel)
-    await mkdir(join(abs, '..'), { recursive: true })
-    await writeFile(abs, content, 'utf8')
-  }
-  return dir
-}
-
-function makeNativeReadToolOutput(absPath: string, content: string): string {
-  const lines = content.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n')
-  const numbered = lines.map((line, i) => `${i + 1}: ${line}`).join('\n')
-  return `<path>${absPath}</path>\n<type>file</type>\n<content>\n${numbered}\n\n(End of file - total ${lines.length} lines)\n</content>`
-}
-
-function makeToolExchange(
-  id: string,
-  name: string,
-  args: Record<string, unknown>,
-  resultText: string,
-  isError = false,
-): Message[] {
-  const callId = id as ToolCallId
-  return [
-    {
-      role: 'assistant',
-      content: [{ type: 'tool-call', id: callId, name, arguments: JSON.stringify(args) }],
-    } as unknown as Message,
-    {
-      role: 'tool',
-      toolCallId: callId,
-      isError,
-      content: [{ type: 'text', text: resultText }],
-    } as unknown as Message,
-  ]
-}
-
-interface HarnessOptions {
-  readonly cwd: string
-  readonly config?: { enabled?: boolean; checkTimeoutMs?: number; maxAutoVerifyCycles?: number }
-  readonly initialMessages?: Message[]
-}
-
-function createHarness(options: HarnessOptions) {
-  const ctx = new Context()
-  const registerTool = vi.fn()
-  const observedEvents: Array<{ target: unknown; observation: unknown; actor: unknown }> = []
-
-  const sessionMessages: Message[] = [...(options.initialMessages ?? [])]
-  const session = {
-    deriveMessages: () => [...sessionMessages],
-  }
-  const agent = { session }
-  const execute = vi.fn(async ({ calls, signal }: ToolBatchInput): Promise<ToolBatchResult> => {
-    const [call] = calls
-    if (!call) throw new Error('Expected one verification call')
-    const args = JSON.parse(call.arguments) as {
-      command: string
-      workdir: string
-      timeoutMs: number
-      env?: NodeJS.ProcessEnv
-    }
-    const { results: [check] } = await runChecksSequentially(
-      [args.command], args.workdir, args.timeoutMs, signal, { env: args.env },
-    )
-    const result: ToolExecutionResult = {
-      isError: false,
-      value: { kind: 'foreground', cwd: args.workdir, exitCode: check?.exitCode ?? null },
-      content: [{ type: 'text', text: check?.rawOutput ?? '' }],
-    }
-    ctx.emit('tools/result', { name: call.name, callId: call.id, arguments: args, agent, signal } as never, result)
-    return { results: [{ callId: call.id, result }], additionalContexts: [], concluded: false }
-  })
-
-  ctx.provide('tools')
-  ctx.set('tools', { register: registerTool, execute })
-  ctx.provide('workingDirectory')
-  ctx.set('workingDirectory', { get: () => options.cwd })
-  ctx.provide('fs')
-  ctx.set('fs', {
-    resolve: async (requestedPath: string) => ({
-      targetKey: resolve(options.cwd, requestedPath),
-      displayPath: requestedPath,
-    }),
-    stat: async () => ({ type: 'file', version: { etag: 'v1' } }),
-  })
-  ctx.on('fs/observed', (target, observation, actor) => {
-    observedEvents.push({ target, observation, actor })
-  })
-
-  apply(ctx, options.config)
-
-  function postExecute(
-    name: string,
-    args: Record<string, unknown>,
-    contentText: string,
-    extra: { isError?: boolean; value?: Record<string, unknown> } = {},
-  ) {
-    const exec = {
-      name,
-      arguments: args,
-      agent,
-      callId: 'manual-check',
-      signal: new AbortController().signal,
-    }
-    const result = {
-      isError: extra.isError ?? false,
-      value: extra.value,
-      content: [{ type: 'text', text: contentText }],
-    }
-    ctx.emit('tools/result', exec as never, result as never)
-  }
-
-  async function preStep(turn: number, userText?: string) {
-    const incoming: UserMessage[] = userText
-      ? [createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: userText }] })]
-      : []
-    const decision = await ctx.waterfall(
-      'agent/pre-step',
-      { agent, turn, signal: new AbortController().signal } as never,
-      async () => ({ kind: 'enter' as const, messages: incoming }),
-    )
-    if (decision.kind === 'enter') {
-      for (const m of decision.messages) sessionMessages.push(m)
-    }
-    return decision
-  }
-
-  function emitTurnEnd() {
-    ctx.emit('session/event', session as never, { type: 'turn/end' } as never)
-  }
-
-  return { ctx, registerTool, execute, observedEvents, sessionMessages, postExecute, preStep, emitTurnEnd }
-}
-
-afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!
-    await rm(dir, { recursive: true, force: true })
-  }
-})
+import { describe, expect, it } from 'vitest'
+import { matchSessionKnownSources, runChecksSequentially } from '../src/index.js'
+import { createHarness, makeNativeReadToolOutput, makeToolExchange, makeTempWorkspace } from './support/harness.js'
 
 describe('plugin registration surface', () => {
   it('registers zero tools when enabled and zero hooks when disabled', async () => {
@@ -193,7 +45,7 @@ describe('matchSessionKnownSources', () => {
         content: testBody,
       }, 'ok'),
       createUserMessage({
-        source: { kind: 'dsh-fix-loop-router', form: 'notice', summary: 'preloaded' },
+        source: { kind: 'dsh-interstep', form: 'notice', summary: 'preloaded' },
         content: [{
           type: 'text',
           text: `<reference_file path="check.js" totalLines="1" complete="true" reason="script">\nconsole.log(1)\n</reference_file>`,
@@ -209,7 +61,7 @@ describe('matchSessionKnownSources', () => {
   })
 })
 
-describe('inter-step fix-loop state machine', () => {
+describe('verification workflow', () => {
   it.each([
     { name: 'another command', tool: 'pwsh', args: { command: 'node check-format.mjs' }, exitCode: 0 },
     { name: 'another failing check', tool: 'pwsh', args: { command: 'node check-format.mjs' }, exitCode: 1 },
@@ -234,7 +86,7 @@ describe('inter-step fix-loop state machine', () => {
     expect(call?.name).toBe('pwsh')
     expect(JSON.parse(call!.arguments)).toMatchObject({ command: 'node check.mjs', workdir: cwd })
     expect(verify.kind === 'enter' && verify.messages.map((message) => message.source)).toContainEqual(
-      { kind: 'dsh-fix-loop-router', form: 'notice', summary: 'Auto-verification failed with remaining errors' },
+      { kind: 'dsh-interstep', form: 'notice', summary: 'Auto-verification failed with remaining errors' },
     )
   })
 
@@ -338,6 +190,63 @@ describe('inter-step fix-loop state machine', () => {
     expect(verify.kind === 'enter' && verify.messages[0]?.source).toMatchObject({
       summary: 'Automatic verification incomplete',
     })
+  })
+
+  it('does not consume a PASS from a check that overlapped an edit', async () => {
+    const cwd = await makeTempWorkspace({ 'check.mjs': 'process.exitCode = 1\n' })
+    const h = createHarness({ cwd })
+    const args = { command: 'node check.mjs' }
+    await h.preStep(1, 'Fix the failing check')
+    h.postExecute('pwsh', args, '[exit code: 1]', { value: { exitCode: 1 } })
+    await h.preStep(1)
+
+    const finishCheck = h.startExecute('pwsh', args)
+    h.postExecute('edit', { file_path: 'check.mjs' }, 'edited')
+    finishCheck('old snapshot passed', { value: { exitCode: 0 } })
+    const outcome = await h.preStep(1)
+    expect(h.execute).toHaveBeenCalledTimes(1)
+    expect(outcome.kind === 'enter' && outcome.messages[0]?.source).toMatchObject({
+      summary: 'Auto-verification failed with remaining errors',
+    })
+  })
+
+  it('does not start a loop for an earlier failure superseded by a PASS in the same batch', async () => {
+    const cwd = await makeTempWorkspace({ 'check.mjs': 'process.exitCode = 0\n', 'src/app.ts': 'export const app = 1\n' })
+    const h = createHarness({ cwd })
+    const args = { command: 'node check.mjs' }
+    await h.preStep(1, 'Fix the failing check')
+    h.postExecute('pwsh', args, 'src/app.ts(1,1): error TS2322: old failure', { value: { exitCode: 1 } })
+    h.postExecute('pwsh', args, 'passed', { value: { exitCode: 0 } })
+    const outcome = await h.preStep(1)
+    expect(outcome.kind === 'enter' && outcome.messages).toEqual([])
+    h.postExecute('edit', { file_path: 'src/app.ts' }, 'edited')
+    await h.preStep(1)
+    expect(h.execute).not.toHaveBeenCalled()
+  })
+
+  it('locks a Ruff undefined-name check and waits for the edit without preloading its sources', async () => {
+    const cwd = await makeTempWorkspace({ 'src/app.py': 'return missing_name\n' })
+    const h = createHarness({ cwd })
+    await h.preStep(1, 'Fix the Ruff diagnostics')
+    const command = 'ruff check src --output-format=concise'
+    h.postExecute('pwsh', { command }, 'src/app.py:1:8: F821 Undefined name missing_name\nFound 1 error.', { value: { exitCode: 1 } })
+    const initial = await h.preStep(1)
+    expect(initial.kind === 'enter' && initial.messages).toEqual([])
+
+    h.execute.mockImplementationOnce(async ({ calls: [call] }) => ({
+      results: [{
+        callId: call!.id, result: {
+          isError: false, value: { kind: 'foreground', cwd, exitCode: 0 },
+          content: [{ type: 'text', text: 'All checks passed!' }],
+        },
+      }],
+      additionalContexts: [], concluded: false,
+    }))
+    h.postExecute('edit', { file_path: 'src/app.py' }, 'edited')
+    const verify = await h.preStep(1)
+    expect(h.execute).toHaveBeenCalledTimes(1)
+    expect(verify.kind === 'enter' && verify.messages[0]?.source).toMatchObject({ summary: 'Auto-verification passed' })
+    expect(h.observedEvents).toHaveLength(0)
   })
 
   it('reports a zero exit from a replay in a different workdir as incomplete', async () => {

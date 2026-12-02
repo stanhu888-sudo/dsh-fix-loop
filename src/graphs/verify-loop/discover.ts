@@ -1,8 +1,8 @@
-import { readdir, readFile, realpath, stat } from 'node:fs/promises'
+import { lstat, readdir } from 'node:fs/promises'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
-import { isPhysicalPath, pathKey } from '../scoped-files.js'
+import { openWorkspace, pathKey, withinWorkspace, type WorkspaceFiles } from '../scoped-files.js'
 import { cleanBuildLog } from '../triage/cleaner.js'
-import { createProjectModuleResolver, withinWorkspace } from '../typescript-project.js'
+import { createProjectModuleResolver } from '../typescript-project.js'
 import {
   extractFailureAnchorSymbols,
   extractImportSpecifiers,
@@ -57,20 +57,12 @@ const EXTERNAL_SERVICE_RE =
 
 function isSafeReferencePath(rel: string): boolean {
   const normalized = normSlash(rel)
-  if (!normalized || NON_SOURCE_FILE_RE.test(normalized) || SENSITIVE_PATH_RE.test(normalized)) return false
+  if (!normalized || NON_SOURCE_FILE_RE.test(normalized)) return false
   return !normalized.split('/').some((seg) => seg.startsWith('.'))
 }
 
 function normSlash(p: string): string {
   return p.replace(/\\/g, '/').replace(/^\.\//, '')
-}
-
-async function isRegularFile(p: string): Promise<boolean> {
-  try {
-    return (await stat(p)).isFile()
-  } catch {
-    return false
-  }
 }
 
 function escapeRegExp(text: string): string {
@@ -102,9 +94,8 @@ export async function extractLocalCheckScripts(
   cwd: string,
   signal?: AbortSignal,
 ): Promise<string[]> {
-  const physicalCwd = await realpath(cwd)
-  const workspaceFile = async (file: string) =>
-    await isPhysicalPath(cwd, physicalCwd, file).catch(() => false) && await isRegularFile(file)
+  const scope = await openWorkspace(cwd)
+  const workspaceFile = scope.file
   const found = new Set<string>()
   const pkgCache = new Map<string, Record<string, unknown> | null>()
 
@@ -132,7 +123,7 @@ export async function extractLocalCheckScripts(
       scripts = null
       if (await workspaceFile(pkgPath)) {
         try {
-          const parsed = JSON.parse(await readFile(pkgPath, { encoding: 'utf8', signal })) as { scripts?: unknown }
+          const parsed = JSON.parse((await scope.read(pkgPath, signal, 64 * 1024)) ?? 'null') as { scripts?: unknown }
           if (parsed.scripts && typeof parsed.scripts === 'object' && !Array.isArray(parsed.scripts)) {
             scripts = parsed.scripts as Record<string, unknown>
           }
@@ -154,12 +145,12 @@ export async function extractLocalCheckScripts(
 
 async function listEditableWorkspaceFiles(options: {
   readonly cwd: string
-  readonly physicalCwd: string
+  readonly scope: WorkspaceFiles
   readonly allowEditTests: boolean
   readonly resolveAllowedFile?: (path: string) => Promise<string | undefined>
   readonly signal?: AbortSignal
 }): Promise<string[]> {
-  const { cwd, physicalCwd, allowEditTests, resolveAllowedFile, signal } = options
+  const { cwd, scope, allowEditTests, resolveAllowedFile, signal } = options
   const files: string[] = []
   const queue: Array<{ dir: string; depth: number }> = [{ dir: cwd, depth: 0 }]
 
@@ -174,7 +165,7 @@ async function listEditableWorkspaceFiles(options: {
       if (entry.isDirectory()) {
         if (SKIP_SCAN_DIRS.has(entry.name.toLowerCase()) || current.depth >= MAX_SCAN_DEPTH) continue
         const subDir = join(current.dir, entry.name)
-        if (await isPhysicalPath(cwd, physicalCwd, subDir).catch(() => false)) {
+        if (await scope.directory(subDir)) {
           queue.push({ dir: subDir, depth: current.depth + 1 })
         }
         continue
@@ -184,7 +175,7 @@ async function listEditableWorkspaceFiles(options: {
       const rel = normSlash(relative(cwd, full))
       if (!resolveInsideCwd(full, cwd) || NON_SOURCE_FILE_RE.test(rel)) continue
       if (!allowEditTests && isTestFilePath(rel)) continue
-      if (!await isPhysicalPath(cwd, physicalCwd, full).catch(() => false)) continue
+      if (!await scope.file(full)) continue
       if (resolveAllowedFile && !await resolveAllowedFile(full)) continue
       files.push(rel)
     }
@@ -278,17 +269,16 @@ interface StaticScriptDiscovery {
 
 async function discoverFromCheckScripts(options: {
   readonly cwd: string
-  readonly physicalCwd: string
+  readonly scope: WorkspaceFiles
   readonly checkScripts: readonly string[]
   readonly editableFiles: readonly string[]
   readonly allowEditTests: boolean
   readonly resolveAllowedFile?: (path: string) => Promise<string | undefined>
   readonly signal?: AbortSignal
 }): Promise<StaticScriptDiscovery> {
-  const { cwd, physicalCwd, checkScripts, editableFiles, allowEditTests, resolveAllowedFile, signal } = options
-  const resolveProject = createProjectModuleResolver(cwd)
-  const workspaceFile = async (file: string) =>
-    await isPhysicalPath(cwd, physicalCwd, file).catch(() => false) && await isRegularFile(file)
+  const { cwd, scope, checkScripts, editableFiles, allowEditTests, resolveAllowedFile, signal } = options
+  const resolveProject = createProjectModuleResolver(cwd, scope)
+  const workspaceFile = scope.file
   const editableKeys = new Set(editableFiles.map(pathKey))
   const found = new Set<string>()
   const referenceSet = new Set<string>()
@@ -305,13 +295,9 @@ async function discoverFromCheckScripts(options: {
     if (signal?.aborted) break
     const scriptAbs = resolveInsideCwd(scriptRel, cwd)
     if (!scriptAbs || !await workspaceFile(scriptAbs)) continue
-    let raw: string
-    try {
-      raw = (await readFile(scriptAbs, { encoding: 'utf8', signal })).replace(/\r\n/g, '\n')
-    } catch {
-      continue
-    }
-    if (raw.includes('\u0000')) continue
+    const current = await scope.read(scriptAbs, signal)
+    if (current === undefined) continue
+    const raw = current.replace(/\r\n/g, '\n')
     if (isSafeReferencePath(scriptRel)) referenceSet.add(normSlash(scriptRel))
 
     // 0. Local read-only data/spec/fixture files referenced by the verification script (e.g. checks.json)
@@ -323,7 +309,7 @@ async function discoverFromCheckScripts(options: {
 
     // 1. Static imports / requires from the check script
     for (const spec of extractImportSpecifiers(raw, scriptAbs)) {
-      const resolved = resolveProject(spec, scriptAbs) ?? await resolveRelativeModulePath(scriptAbs, spec, cwd)
+      const resolved = await resolveProject(spec, scriptAbs) ?? await resolveRelativeModulePath(scriptAbs, spec, cwd, workspaceFile)
       await acceptPath(resolved)
     }
 
@@ -338,7 +324,7 @@ async function discoverFromCheckScripts(options: {
         if (/^(?:'[^'\r\n]+'|"[^"\r\n]+")$/.test(arg)) continue
         const staticBacktick = /^`([^`$\r\n]+)`$/.exec(arg)
         if (staticBacktick?.[1]) {
-          const resolved = resolveProject(staticBacktick[1], scriptAbs) ?? await resolveRelativeModulePath(scriptAbs, staticBacktick[1], cwd)
+          const resolved = await resolveProject(staticBacktick[1], scriptAbs) ?? await resolveRelativeModulePath(scriptAbs, staticBacktick[1], cwd, workspaceFile)
           await acceptPath(resolved)
           continue
         }
@@ -383,21 +369,21 @@ export async function discoverTargetScope(options: {
   if (checkScripts.length === 0) {
     return { targets: [], newTargets: [], referenceFiles: [], source: 'none' }
   }
-  const physicalCwd = await realpath(cwd)
+  const scope = await openWorkspace(cwd)
   const existingKeys = new Set([
     ...currentImplFiles.map((f) => pathKey(f.file)),
     ...options.existingTargets.map((f) => pathKey(normSlash(f))),
   ])
 
   const editableFiles = await listEditableWorkspaceFiles({
-    cwd, physicalCwd, allowEditTests, resolveAllowedFile, signal,
+    cwd, scope, allowEditTests, resolveAllowedFile, signal,
   })
   if (editableFiles.length === 0) {
     return { targets: [], newTargets: [], referenceFiles: [], source: 'none' }
   }
 
   const staticDiscovery = await discoverFromCheckScripts({
-    cwd, physicalCwd, checkScripts, editableFiles, allowEditTests, resolveAllowedFile, signal,
+    cwd, scope, checkScripts, editableFiles, allowEditTests, resolveAllowedFile, signal,
   })
   const staticNew = staticDiscovery.targets.filter((file) => !existingKeys.has(pathKey(file)))
   return {
@@ -431,10 +417,9 @@ export async function expandDeepContext(options: {
   const { cwd, implFiles, failingAssertions, testContextFiles, allowEditTests, resolveAllowedFile, signal } = options
   if (implFiles.length === 0) return { expandedFiles: [], source: 'none' }
 
-  const physicalCwd = await realpath(cwd)
-  const workspaceFile = async (file: string) =>
-    await isPhysicalPath(cwd, physicalCwd, file).catch(() => false) && await isRegularFile(file)
-  const resolveProject = createProjectModuleResolver(cwd)
+  const scope = await openWorkspace(cwd)
+  const workspaceFile = scope.file
+  const resolveProject = createProjectModuleResolver(cwd, scope)
   const alreadyLoaded = new Set<string>([
     ...implFiles.map((f) => pathKey(f.file)),
     ...options.existingExpanded.map((f) => pathKey(normSlash(f))),
@@ -462,14 +447,11 @@ export async function expandDeepContext(options: {
   while (importQueue.length > 0 && importHits.length < MAX_EXPANDED_CONTEXT_FILES && !signal?.aborted) {
     const current = importQueue.shift()!
     if (current.depth >= 2) continue
-    let source: string
-    try {
-      source = (await readFile(current.absPath, { encoding: 'utf8', signal })).replace(/\r\n/g, '\n')
-    } catch {
-      continue
-    }
+    const raw = await scope.read(current.absPath, signal)
+    if (raw === undefined) continue
+    const source = raw.replace(/\r\n/g, '\n')
     for (const spec of extractImportSpecifiers(source, current.absPath)) {
-      const resolved = resolveProject(spec, current.absPath) ?? await resolveRelativeModulePath(current.absPath, spec, cwd)
+      const resolved = await resolveProject(spec, current.absPath) ?? await resolveRelativeModulePath(current.absPath, spec, cwd, workspaceFile)
       if (!resolved) continue
       const beforeCount = importHits.length
       await addImportHit(resolved)
@@ -494,7 +476,7 @@ export async function expandDeepContext(options: {
           [...implFiles, ...testContextFiles].map((f) => extname(f.file).toLowerCase()).filter(Boolean),
         )
         const editable = await listEditableWorkspaceFiles({
-          cwd, physicalCwd, allowEditTests, resolveAllowedFile, signal,
+          cwd, scope, allowEditTests, resolveAllowedFile, signal,
         })
         let scannedBytes = 0
         let scannedFiles = 0
@@ -504,13 +486,8 @@ export async function expandDeepContext(options: {
           if (alreadyLoaded.has(key) || importSeen.has(key)) continue
           if (extSet.size > 0 && !extSet.has(extname(rel).toLowerCase())) continue
           const abs = resolve(cwd, rel)
-          let text: string
-          try {
-            text = await readFile(abs, { encoding: 'utf8', signal })
-          } catch {
-            continue
-          }
-          if (text.includes('\u0000')) continue
+          const text = await scope.read(abs, signal, MAX_SYMBOL_SCAN_BYTES - scannedBytes)
+          if (text === undefined) continue
           scannedFiles += 1
           scannedBytes += text.length
           if (!missingSymbols.some((sym) => text.includes(sym))) continue
@@ -553,7 +530,8 @@ async function readDeclaredNodeDependencies(
   const names = new Set<string>()
   const pkgPath = join(cwd, 'package.json')
   try {
-    const parsed = JSON.parse(await readFile(pkgPath, { encoding: 'utf8', signal })) as Record<string, unknown>
+    const scope = await openWorkspace(cwd)
+    const parsed = JSON.parse((await scope.read(pkgPath, signal, 64 * 1024)) ?? 'null') as Record<string, unknown>
     for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
       const section = parsed[field]
       if (section && typeof section === 'object' && !Array.isArray(section)) {
@@ -563,14 +541,14 @@ async function readDeclaredNodeDependencies(
   } catch {
     // Ignore absent or malformed package.json
   }
-  const hasNodeModules = await stat(join(cwd, 'node_modules')).then((s) => s.isDirectory(), () => false)
+  const hasNodeModules = await lstat(join(cwd, 'node_modules')).then((s) => s.isDirectory() || s.isSymbolicLink(), () => false)
   return { names, hasNodeModules }
 }
 
 /**
  * 0-LLM pre-check fast-fail detector: catches clear non-code environment/external failures
  * (missing CLI/script, uninstalled declared dependency, OS permission/disk error, or unreachable
- * external DB/broker) so the fix-loop exits immediately and notifies the agent.
+ * external DB/broker) so the verification workflow exits immediately and notifies the agent.
  */
 export async function detectNonCodeEnvironmentFailure(
   checkResults: readonly CheckCommandResult[],

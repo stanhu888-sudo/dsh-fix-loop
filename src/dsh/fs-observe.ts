@@ -1,4 +1,5 @@
 import { relative } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
 
@@ -27,7 +28,7 @@ interface DshWorkingDirLike {
 
 /**
  * Emit official DSH `fs/observed` events via `ctx.fs` for files whose verbatim
- * source code was directly embedded into a pre-loaded fix-loop context message.
+ * source code was directly embedded into a workflow notice.
  *
  * This registers the real CAS `info.version` with `dsh-fs-observation-policy`
  * so the main agent can immediately call `edit` on those files without wasting
@@ -39,6 +40,7 @@ export async function observeFilesInSession(
   filePaths: readonly string[],
   fallbackCwd?: string,
   deletedPaths: readonly string[] = [],
+  confirmSource?: (filePath: string) => Promise<boolean>,
 ): Promise<ReadonlySet<string>> {
   const observed = new Set<string>()
   if (filePaths.length === 0) return observed
@@ -69,6 +71,9 @@ export async function observeFilesInSession(
         })
         const info = await fsService.stat(target, exec.signal)
         if (deleted.has(filePath) ? info !== undefined : info?.type !== 'file') return
+        if (confirmSource && (!await confirmSource(filePath)
+          || !isDeepStrictEqual(info?.version, (await fsService.stat(target, exec.signal))?.version))) return
+        if (exec.signal.aborted) return
         ;(ctx as unknown as { emit(event: string, ...args: unknown[]): void }).emit(
           'fs/observed',
           target,

@@ -1,4 +1,5 @@
 import type { ErrorCluster, FailureCategory, ParsedError, SourceLocation, ToolchainKind } from './types.js'
+import { parseLocatedDiagnostics } from './located-diagnostics.js'
 
 /**
  * Node 2: Multi-toolchain deterministic error extraction, fingerprinting,
@@ -488,7 +489,8 @@ function parseGo(lines: readonly string[]): ParsedError[] {
     const comp = goCompileRe.exec(line)
     if (comp?.[1] && comp[2] && comp[4]) {
       const msg = comp[4].trim()
-      const category: FailureCategory = /syntax error|expected/i.test(msg)
+      const rule = /\s+\(([a-z][a-z0-9_-]+)\)$/.exec(msg)?.[1]
+      const category: FailureCategory = rule ? 'lint' : /syntax error|expected/i.test(msg)
         ? 'syntax'
         : /could not import|no required module/i.test(msg)
           ? 'dependency-import'
@@ -496,6 +498,7 @@ function parseGo(lines: readonly string[]): ParsedError[] {
       results.push({
         toolchain: 'go',
         category,
+        ...(rule ? { code: rule } : {}),
         message: msg,
         location: { file: normalizePath(comp[1]), line: Number(comp[2]), column: comp[3] ? Number(comp[3]) : undefined },
         excerpt: line.trim(),
@@ -562,7 +565,8 @@ function parseRust(lines: readonly string[]): ParsedError[] {
           break
         }
       }
-      const category: FailureCategory = /unresolved import|failed to resolve/i.test(msg)
+      const clippy = lines.slice(i + 1, i + 14).join('\n').match(/\bclippy::([a-z0-9_]+)/)?.[1]
+      const category: FailureCategory = clippy ? 'lint' : /unresolved import|failed to resolve/i.test(msg)
         ? 'dependency-import'
         : /expected .*, found/i.test(msg) || code === 'E0308'
           ? 'type'
@@ -570,7 +574,7 @@ function parseRust(lines: readonly string[]): ParsedError[] {
       results.push({
         toolchain: 'rust',
         category,
-        ...(code ? { code } : {}),
+        ...(code || clippy ? { code: code ?? clippy } : {}),
         message: msg,
         ...(location ? { location } : {}),
         excerpt: excerptLines.join('\n').trim(),
@@ -786,6 +790,7 @@ export function parseAndClusterErrors(cleanedOutput: string, maxClusters = 6): P
     ...parseRust(lines),
     ...parseJava(lines),
     ...parseCpp(lines),
+    ...parseLocatedDiagnostics(cleanedOutput, lines),
   ]
 
   const allErrors = specialized.length > 0 ? specialized : parseGeneric(lines)

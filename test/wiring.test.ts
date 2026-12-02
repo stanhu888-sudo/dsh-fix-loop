@@ -1,11 +1,11 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { ConfigSchema, resolveFixLoopConfig } from '../src/config.js'
+import { ConfigSchema, resolveInterstepConfig } from '../src/config.js'
 
 /**
  * Configuration wiring gate:
- * 1. The README config table and `resolveFixLoopConfig({})` agree on every default.
+ * 1. The README config table and `resolveInterstepConfig({})` agree on every default.
  * 2. Every documented field is read by runtime code (not just declared in `config.ts`).
  * 3. `ConfigSchema` applies the same defaults the resolver does.
  * 4. The shipped `cordis.patch.yml` carries no endpoint, key or token.
@@ -59,6 +59,7 @@ function parseDefault(raw: string): ExpectedDefault {
   if (text === '无') return { kind: 'undefined' }
   if (text === 'true') return { kind: 'value', value: true }
   if (text === 'false') return { kind: 'value', value: false }
+  if (text === '[]') return { kind: 'value', value: [] }
   if (/^'[^']*'$/.test(text)) return { kind: 'value', value: text.slice(1, -1) }
   if (/^-?\d[\d_]*$/.test(text)) return { kind: 'value', value: Number(text.replace(/_/g, '')) }
   return { kind: 'prose' }
@@ -77,13 +78,12 @@ function leafPaths(value: unknown, prefix = ''): string[] {
     .flatMap(([key, child]) => leafPaths(child, prefix ? `${prefix}.${key}` : key))
 }
 
-const resolved = resolveFixLoopConfig({})
+const resolved = resolveInterstepConfig({})
 const rows = readmeConfigRows()
 
 describe('documented configuration is the configuration that runs', () => {
   it('documents the exact set of minimal knobs', () => {
     expect(rows.length).toBe(leafPaths(resolved).length)
-    expect(rows.length).toBe(3)
   })
 
   it('documents every configurable field', () => {
@@ -101,7 +101,7 @@ describe('documented configuration is the configuration that runs', () => {
     expect(phantom.map((row) => row.field)).toEqual([])
   })
 
-  it('matches resolveFixLoopConfig({}) for every documented default', () => {
+  it('matches resolveInterstepConfig({}) for every documented default', () => {
     const mismatches: string[] = []
     for (const row of rows) {
       const expected = parseDefault(row.raw)
@@ -111,7 +111,7 @@ describe('documented configuration is the configuration that runs', () => {
         continue
       }
       if (expected.kind === 'prose') continue
-      if (actual !== expected.value) {
+      if (JSON.stringify(actual) !== JSON.stringify(expected.value)) {
         mismatches.push(`${row.field}: README ${JSON.stringify(expected.value)} vs resolved ${JSON.stringify(actual)}`)
       }
     }
@@ -123,9 +123,8 @@ describe('documented configuration is the configuration that runs', () => {
     const diffs: string[] = []
     for (const path of leafPaths(resolved)) {
       const schemaValue = atPath(fromSchema, path)
-      if (schemaValue === undefined) continue
       const resolvedValue = atPath(resolved, path)
-      if (schemaValue !== resolvedValue) {
+      if (JSON.stringify(schemaValue) !== JSON.stringify(resolvedValue)) {
         diffs.push(`${path}: schema ${JSON.stringify(schemaValue)} vs resolved ${JSON.stringify(resolvedValue)}`)
       }
     }
@@ -165,6 +164,7 @@ describe('documented configuration is the configuration that runs', () => {
   })
 
   it('ships a patch layer without endpoints, keys or tokens', () => {
+    expect(PATCH).toMatch(/id: interstep\s+name: 'dsh-interstep'/)
     expect(PATCH).not.toMatch(/https?:\/\//i)
     expect(PATCH).not.toMatch(/(?:api[_-]?key|token|secret|password)\s*[:=]/i)
     expect(PATCH).not.toMatch(/sk-[A-Za-z0-9]{8,}/)

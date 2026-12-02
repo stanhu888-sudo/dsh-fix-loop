@@ -19,6 +19,7 @@
  */
 
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { createServer, request as httpRequest } from 'node:http'
 import { join, resolve } from 'node:path'
 
@@ -35,7 +36,7 @@ const DUMP_DIR = flag('dump-bodies', '')
 mkdirSync(LOG_DIR, { recursive: true })
 if (DUMP_DIR) mkdirSync(resolve(DUMP_DIR), { recursive: true })
 
-/** Per-run request counter, so a dumped body keeps the order the model saw it in. */
+/** Per-run order belongs to the request, even if responses finish out of order. */
 const requestCounts = new Map()
 
 /** `/run/<runId>/v1/chat/completions` → `{ runId, path: '/v1/chat/completions' }`. */
@@ -86,12 +87,35 @@ const server = createServer((req, res) => {
       requestBody = undefined
     }
 
+    const requestIndex = (requestCounts.get(runId) ?? 0) + 1
+    requestCounts.set(runId, requestIndex)
+    const messages = requestBody?.messages ?? []
+    const noticeSeen = messages.some((message) => {
+      const content = typeof message.content === 'string' ? message.content
+        : message.content?.map?.((block) => block.text ?? '').join('\n') ?? ''
+      return message.role === 'user' && /^\[dsh-interstep\]/m.test(content)
+    })
+    const evidence = {
+      ts: startedAt,
+      runId,
+      requestIndex,
+      requestSha256: createHash('sha256').update(body).digest('hex'),
+      path,
+      model: requestBody?.model,
+      requestedUsage: requestBody?.stream_options?.include_usage ?? null,
+      requestKind: Array.isArray(requestBody?.tools) && requestBody.tools.length > 0 ? 'conversation' : 'side',
+      noticeSeen,
+    }
+    const logUsage = (result) => appendFileSync(join(LOG_DIR, `${runId}.usage.jsonl`), JSON.stringify({
+      ...evidence,
+      ms: Date.now() - startedAt,
+      ...result,
+    }) + '\n')
+
     if (DUMP_DIR && requestBody) {
-      const next = (requestCounts.get(runId) ?? 0) + 1
-      requestCounts.set(runId, next)
       const dir = resolve(DUMP_DIR, runId)
       mkdirSync(dir, { recursive: true })
-      writeFileSync(join(dir, `${String(next).padStart(3, '0')}.json`), JSON.stringify(requestBody, null, 2))
+      writeFileSync(join(dir, `${String(requestIndex).padStart(3, '0')}.json`), JSON.stringify(requestBody, null, 2))
     }
 
     const upstream = httpRequest({
@@ -100,7 +124,7 @@ const server = createServer((req, res) => {
       path,
       method: req.method,
         headers: { ...req.headers, host: UPSTREAM.host },
-      },      (upstreamRes) => {
+      }, (upstreamRes) => {
         res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers)
         const streamed = String(upstreamRes.headers['content-type'] ?? '').includes('event-stream')
         const received = []
@@ -112,34 +136,17 @@ const server = createServer((req, res) => {
           res.end()
           const text = Buffer.concat(received).toString('utf8')
           const usage = extractUsage(text, streamed)
-          /**
-           * Did this request's context already contain the router's delegation hint? That separates
-           * "the router never noticed the failure" from "the model saw the hint and kept working".
-           */
-          const serializedMsgs = JSON.stringify(requestBody?.messages ?? [])
-          const noticeSeen = serializedMsgs.includes('Failing verification check detected')
-            || serializedMsgs.includes('[dsh-fix-loop]')
-          appendFileSync(join(LOG_DIR, `${runId}.usage.jsonl`), JSON.stringify({
-            ts: startedAt,
-            ms: Date.now() - startedAt,
-            runId,
-            path,
+          logUsage({
             stream: streamed,
             status: upstreamRes.statusCode,
-            model: requestBody?.model,
-            requestedUsage: requestBody?.stream_options?.include_usage ?? null,
-            /** Coarse and honest: a title request is a tiny standalone call with no tool list. */
-            requestKind: Array.isArray(requestBody?.tools) && requestBody.tools.length > 0
-              ? 'conversation'
-              : 'side',
-            noticeSeen,
             usage: usage ?? null,
-          }) + '\n')
+          })
         })
       },
     )
 
     upstream.on('error', (error) => {
+      logUsage({ status: 502, usage: null })
       if (!res.headersSent) res.writeHead(502, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: { message: `proxy upstream error: ${error.message}` } }))
     })

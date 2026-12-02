@@ -16,7 +16,7 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 
 const ROOT = resolve(import.meta.dirname, '..', '..')
 const argv = process.argv.slice(2)
@@ -30,6 +30,7 @@ const README = join(ROOT, 'README.md')
 const README_START = '<!-- bench:start -->'
 const README_END = '<!-- bench:end -->'
 const write = argv.includes('--write')
+const strict = argv.includes('--strict')
 
 if (!existsSync(resultsPath)) {
   console.error(`No results at ${resultsPath}. Run bench/ab/run-ab.mjs first.`)
@@ -88,6 +89,30 @@ if (incomplete.length) {
 
 const missingArms = ARMS.filter((arm) => !rows.some((row) => row.arm === arm))
 if (missingArms.length) refuse([`no rows for arm(s): ${missingArms.join(', ')}`])
+
+const pairedInputs = new Map()
+for (const row of rows) {
+  const key = `${row.order}#${row.rep}`
+  const pair = pairedInputs.get(key) ?? []
+  pair.push(row)
+  pairedInputs.set(key, pair)
+}
+const sameP0 = (pair) => pair.length === 2 && pair[0].arm !== pair[1].arm
+  && /^[a-f0-9]{64}$/.test(pair[0].firstRequestSha256 ?? '') && pair[0].firstRequestSha256 === pair[1].firstRequestSha256
+const p0Pairs = [...pairedInputs.values()].filter(sameP0).length
+if (strict) {
+  const problems = []
+  if (rows.length !== 12 || pairedInputs.size !== 6
+    || rows.filter((row) => row.order === 'bare-first').length !== 6
+    || rows.filter((row) => row.order === `${TREATMENT}-first`).length !== 6) {
+    problems.push('expected six independent pairs split evenly across both orders')
+  }
+  if (p0Pairs !== pairedInputs.size) problems.push('first conversation request bytes differ or their SHA-256 evidence is incomplete')
+  if (rows.some((row) => !row.passed || row.testsTouched !== 0)) problems.push('independent verification failed or a test file changed')
+  if (!rows[0].condition?.checkpointSha256) problems.push('missing workload/session checkpoint seal')
+  if (rows.some((row) => row.arm === BASE && row.noticeRequests !== 0)) problems.push('bare arm contains an Interstep notice')
+  if (problems.length) refuse(problems)
+}
 
 // ── stats ──────────────────────────────────────────────────────────────────
 
@@ -154,7 +179,7 @@ for (const [label, read, format, unit] of [
   ['merged cost', (row) => row.costCny, (v) => v.toFixed(5), ' ¥'],
   ['uncached input tokens', (row) => row.tokens.input, (v) => String(v), ''],
   ['cache-read tokens', (row) => row.tokens.cache, (v) => String(v), ''],
-  ['output tokens', (row) => row.tokens.output, (v) => String(v), ''],
+  ['answer tokens', (row) => Math.max(0, row.tokens.output - row.tokens.reasoning), (v) => String(v), ''],
   ['reasoning tokens', (row) => row.tokens.reasoning, (v) => String(v), ''],
 ]) {
   const a = stats(BASE, read)
@@ -200,6 +225,7 @@ emit('')
 emit('## Integrity')
 const passed = rows.filter((row) => row.passed).length
 emit(`- independent check passed: ${passed} / ${rows.length}`)
+emit(`- first conversation requests byte-identical: ${p0Pairs} / ${pairedInputs.size} pairs (raw SHA-256)`)
 emit(`- runs that edited a test file: ${rows.filter((row) => row.testsTouched > 0).length}`)
 emit(`- ${BASE} arm never triggered the plugin: ${rows.filter((row) => row.arm === BASE).every((row) => !isTriggered(row))}`)
 emit(`- ${TREATMENT} arm triggered in every run: ${rows.filter((row) => row.arm === TREATMENT).every(isTriggered)}`)
@@ -208,7 +234,7 @@ emit(`- requests per run: ${rows.map((row) => row.requests).join(', ')} (all acc
 emit(`- cache hit rate per run: ${rows.map((row) => `${(row.cacheHitRate * 100).toFixed(1)}%`).join(', ')}`)
 emit(`- runs below the n=6 supplementary floor: ${ARMS.filter((arm, i) => counts[i] < 6).join(', ') || 'none'}`)
 
-if (TREATMENT.startsWith('natural') || TREATMENT === 'fix-loop') {
+if (TREATMENT.startsWith('natural') || TREATMENT === 'interstep') {
   const naturalRows = rows.filter((row) => row.arm === TREATMENT)
   const triggered = naturalRows.filter(isTriggered)
   const idle = naturalRows.filter((row) => !isTriggered(row))
@@ -220,7 +246,7 @@ if (TREATMENT.startsWith('natural') || TREATMENT === 'fix-loop') {
   emit(`- trigger rate: ${triggered.length} / ${naturalRows.length} (${((100 * triggered.length) / naturalRows.length).toFixed(0)}%)`)
   if (naturalRows.some((row) => typeof row.noticeRequests === 'number')) {
     const notified = naturalRows.filter((row) => row.noticeRequests > 0)
-    emit(`- fix-loop notice delivered: ${notified.length} / ${naturalRows.length} runs`
+    emit(`- workflow notice delivered: ${notified.length} / ${naturalRows.length} runs`
       + (notified.length ? ` (first seen at request #${notified.map((row) => row.firstNoticeRequest).join(', ')})` : ''))
   }
   if (triggered.length > 0) {
@@ -250,7 +276,7 @@ const buckets = (arm) => {
   return {
     uncached: armRows.reduce((sum, row) => sum + row.tokens.input, 0),
     cache: armRows.reduce((sum, row) => sum + row.tokens.cache, 0),
-    output: armRows.reduce((sum, row) => sum + row.tokens.output, 0),
+    output: armRows.reduce((sum, row) => sum + Math.max(0, row.tokens.output - row.tokens.reasoning), 0),
     reasoning: armRows.reduce((sum, row) => sum + row.tokens.reasoning, 0),
   }
 }
@@ -263,7 +289,7 @@ emit(`| 4 | main-session tool calls | ${stats(BASE, (row) => row.toolCalls).medi
 emit(`| 5 | main context carried (KB, median) | ${kb(BASE).toFixed(1)} → ${kb(TREATMENT).toFixed(1)} (${pct(kb(BASE), kb(TREATMENT)).toFixed(1)}%) |`)
 const bBase = buckets(BASE)
 const bTreat = buckets(TREATMENT)
-emit(`| 6 | four token buckets (main+child, total) | ${BASE}: uncached ${bBase.uncached} / cache ${bBase.cache} / output ${bBase.output} / reasoning ${bBase.reasoning} — ${TREATMENT}: uncached ${bTreat.uncached} / cache ${bTreat.cache} / output ${bTreat.output} / reasoning ${bTreat.reasoning} |`)
+emit(`| 6 | four token buckets (all requests) | ${BASE}: uncached ${bBase.uncached} / cache ${bBase.cache} / answer ${bBase.output} / reasoning ${bBase.reasoning} — ${TREATMENT}: uncached ${bTreat.uncached} / cache ${bTreat.cache} / answer ${bTreat.output} / reasoning ${bTreat.reasoning} |`)
 emit(`| 7 | merged cost (median, IQR, range) | ${BASE} ¥${costStats.base.median.toFixed(5)} (${costStats.base.p25.toFixed(5)}–${costStats.base.p75.toFixed(5)}, ¥${costStats.base.min.toFixed(5)}–${costStats.base.max.toFixed(5)}) → ${TREATMENT} ¥${costStats.treat.median.toFixed(5)} (${costStats.treat.p25.toFixed(5)}–${costStats.treat.p75.toFixed(5)}, ¥${costStats.treat.min.toFixed(5)}–¥${costStats.treat.max.toFixed(5)}), ${pct(costStats.base.median, costStats.treat.median).toFixed(1)}%; no bootstrap CI at n=${counts[0]} |`)
 emit(`| 8 | cost per resolved run | ${fmtResolved(resolvedRate(BASE))} → ${fmtResolved(resolvedRate(TREATMENT))} (${(typeof resolvedRate(BASE) === 'number' && typeof resolvedRate(TREATMENT) === 'number') ? `${pct(resolvedRate(BASE), resolvedRate(TREATMENT)).toFixed(1)}%` : 'n/a'}) |`)
 const triggerRow = rows.filter((row) => row.arm === TREATMENT && isTriggered(row)).length
@@ -359,7 +385,7 @@ function renderBenchBlock() {
   const lines = [
     `同条件对称 A/B（每臂 ${counts[0]} 次、两种顺序共 ${pairs} 对，${rows.length} 次运行）：`,
     '',
-    `| 指标 | 无插件（\`${BASE}\`） | 启用 \`dsh-fix-loop\`（\`${TREATMENT}\`） | 中位数变化 |`,
+    `| 指标 | 无插件（\`${BASE}\`） | 启用 \`dsh-interstep\`（\`${TREATMENT}\`） | 中位数变化 |`,
     '| :--- | :--- | :--- | :--- |',
     `| 端到端耗时 | ${range(BASE, (row) => row.wallS, (v) => v.toFixed(1), ' s')} | ${range(TREATMENT, (row) => row.wallS, (v) => v.toFixed(1), ' s')} | **${pct(stats(BASE, (row) => row.wallS).median, stats(TREATMENT, (row) => row.wallS).median).toFixed(1)}%** |`,
     `| 会话步数 | ${range(BASE, (row) => row.steps, (v) => String(v))} | ${range(TREATMENT, (row) => row.steps, (v) => String(v))} | **${pct(stats(BASE, (row) => row.steps).median, stats(TREATMENT, (row) => row.steps).median).toFixed(1)}%** |`,
@@ -373,15 +399,16 @@ function renderBenchBlock() {
 
 if (write) {
   const header = [
-    '# dsh-fix-loop A/B 实测汇总',
+    '# dsh-interstep A/B 实测汇总',
     '',
     '由 `bench/ab/summarize.mjs --write` 自动生成，无手工抄录。',
     '',
-    `- 对照：\`${BASE}\`（profile 用 \`--dump-config\` 校验 \`id: fix-loop\` 已禁用）vs \`${TREATMENT}\`（启用 \`dsh-fix-loop\`）`,
+    `- 对照：\`${BASE}\`（profile 用 \`--dump-config\` 校验 \`id: interstep\` 已禁用）vs \`${TREATMENT}\`（启用 \`dsh-interstep\`）`,
     `- 样本：${rows.length} 次运行，每臂 ${counts[0]} 次`,
     '- 计费：每次运行独立的代理日志 `runs/<runId>.usage.jsonl`，公式见 `src/metrics/cost.ts`',
     '',
   ].join('\n')
+  mkdirSync(dirname(CLAIM_SUMMARY), { recursive: true })
   writeFileSync(CLAIM_SUMMARY, `${header}${report}\n`)
 
   mkdirSync(join(ROOT, 'docs', 'assets'), { recursive: true })

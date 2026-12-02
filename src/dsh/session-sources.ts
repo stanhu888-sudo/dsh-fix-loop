@@ -1,6 +1,6 @@
 import { isAbsolute, resolve } from 'node:path'
 import type { Message, ToolCallId } from '@deepseek-ai/dsh-llm'
-import { pathKey } from '../graphs/scoped-files.js'
+import { pathKey, sourceFingerprint } from '../graphs/scoped-files.js'
 
 function normalizeLogicalText(text: string): string {
   return text.replace(/\r\n/g, '\n').replace(/\n$/, '')
@@ -25,26 +25,47 @@ export function matchSessionKnownSources(
 ): {
   readonly hasKnownPath: (absPath: string) => boolean
   readonly matchesSource: (absPath: string, current: string) => boolean
+  readonly matchesWindow: (absPath: string, digest: string, excerpt: string) => boolean
   readonly hasCompleteTestFile: (relOrAbsPath: string) => boolean
 } {
   const pendingCalls = new Map<ToolCallId, { readonly name: string; readonly args: Record<string, unknown> | undefined }>()
   const sources = new Map<string, string>()
+  const windows = new Map<string, Map<string, Set<string>>>()
   const shownTests = new Set<string>()
 
   const parseEmbeddedFileTags = (text: string): void => {
-    const fileRe = /<(file|reference_file|test_file)\s+([^>]+)>\n([\s\S]*?)\n<\/\1>/g
-    for (const m of text.matchAll(fileRe)) {
-      const tag = m[1]
+    const fileRe = /<(file|reference_file|test_file)\s+([^>\r\n]+)>\n/g
+    for (let m = fileRe.exec(text); m; m = fileRe.exec(text)) {
+      const tag = m[1]!
       const attrs = m[2] ?? ''
-      const body = m[3] ?? ''
-      if (!/\bcomplete="true"/.test(attrs)) continue
+      const length = /\bchars="(\d+)"/.exec(attrs)?.[1]
+      const close = `\n</${tag}>`
+      const start = fileRe.lastIndex
+      const end = length === undefined ? text.indexOf(close, start) : start + Number(length)
+      if (end < start || !text.startsWith(close, end)) continue
+      fileRe.lastIndex = end + close.length
+      const body = text.slice(start, end)
       const pathMatch = /\bpath="([^"]+)"/.exec(attrs)
       if (!pathMatch?.[1]) continue
       const abs = resolveSessionPath(pathMatch[1], cwd)
       if (!abs) continue
       const key = pathKey(abs)
-      if (tag === 'test_file') {
-        shownTests.add(key)
+      if (!/\bcomplete="true"/.test(attrs)) {
+        const digest = /\bdigest="([a-f0-9]{64})"/.exec(attrs)?.[1]
+        if (!digest) continue
+        const revisions = windows.get(key) ?? new Map<string, Set<string>>()
+        const excerpts = revisions.get(digest) ?? new Set<string>()
+        excerpts.add(sourceFingerprint(body))
+        revisions.set(digest, excerpts)
+        windows.set(key, revisions)
+      } else if (tag === 'test_file' || tag === 'reference_file') {
+        const lines = body.split('\n').map((line) => /^(?:[ >]\s+(\d+) \| |(\d+): )(.*)$/.exec(line))
+        if (lines.every((match, index) => match && Number(match[1] ?? match[2]) === index + 1)) {
+          if (tag === 'test_file') shownTests.add(key)
+          sources.set(key, normalizeLogicalText(lines.map((match) => match?.[3] ?? '').join('\n')))
+        } else if (tag === 'reference_file') {
+          sources.set(key, normalizeLogicalText(body))
+        }
       } else {
         sources.set(key, normalizeLogicalText(body))
       }
@@ -53,7 +74,9 @@ export function matchSessionKnownSources(
 
   for (const message of messages) {
     if (message.role === 'user') {
-      if ((message.source as { readonly kind?: string } | undefined)?.kind === 'dsh-fix-loop-router') {
+      const kind = (message.source as { readonly kind?: string } | undefined)?.kind
+      // Migration alias for previously persisted notices.
+      if (kind === 'dsh-interstep' || kind === 'dsh-fix-loop-router') {
         const text = message.content
           .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
           .map((b) => b.text)
@@ -162,9 +185,11 @@ export function matchSessionKnownSources(
   }
 
   return {
-    hasKnownPath: (absPath: string): boolean => sources.has(pathKey(resolve(absPath))),
+    hasKnownPath: (absPath: string): boolean => sources.has(pathKey(resolve(absPath))) || windows.has(pathKey(resolve(absPath))),
     matchesSource: (absPath: string, current: string): boolean =>
       sources.get(pathKey(resolve(absPath))) === normalizeLogicalText(current),
+    matchesWindow: (absPath: string, digest: string, excerpt: string): boolean =>
+      windows.get(pathKey(resolve(absPath)))?.get(digest)?.has(sourceFingerprint(excerpt)) === true,
     hasCompleteTestFile: (relOrAbsPath: string): boolean => {
       const abs = resolveSessionPath(relOrAbsPath, cwd)
       return abs ? shownTests.has(pathKey(abs)) : false

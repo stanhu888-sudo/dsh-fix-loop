@@ -18,7 +18,7 @@ import { join, resolve } from 'node:path'
 
 const ROOT = resolve(import.meta.dirname, '..')
 const PUBLIC_SUBPATHS = [
-  'dsh-fix-loop',
+  'dsh-interstep',
 ]
 
 const problems = []
@@ -41,7 +41,7 @@ check('zero runtime dependencies', runtimeDeps.length === 0, `dependencies = ${J
 
 // 2. tarball whitelist ---------------------------------------------------------
 
-const packDir = mkdtempSync(join(tmpdir(), 'dsh-fix-loop-pack-'))
+const packDir = mkdtempSync(join(tmpdir(), 'dsh-interstep-pack-'))
 let tarball
 try {
   run('pnpm', ['pack', '--pack-destination', packDir], { shell: true })
@@ -88,7 +88,7 @@ rmSync(unpacked, { recursive: true, force: true })
 mkdirSync(unpacked, { recursive: true })
 try {
   run('tar', ['-xzf', tarball, '-C', unpacked])
-  const installed = join(unpacked, 'node_modules', 'dsh-fix-loop')
+  const installed = join(unpacked, 'node_modules', 'dsh-interstep')
   mkdirSync(join(unpacked, 'node_modules'), { recursive: true })
   symlinkSync(join(unpacked, 'package'), installed, 'junction')
 

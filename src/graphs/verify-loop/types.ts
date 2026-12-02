@@ -33,4 +33,6 @@ export interface LocalizedSourceFile {
   readonly isComplete: boolean
   readonly content: string
   readonly reason: string
+  /** Revision of the full source, including when content is only a window. */
+  readonly sourceDigest?: string
 }
