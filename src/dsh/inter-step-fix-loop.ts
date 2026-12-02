@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { realpath } from 'node:fs/promises'
+import { readFile, realpath } from 'node:fs/promises'
 import { isAbsolute, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolCallId, UserMessage } from '@deepseek-ai/dsh-llm'
@@ -74,6 +74,27 @@ function passNotice(check: CheckCommandResult, target: VerificationTarget): User
   }
   lines.push(`Verification is final for the current workspace files—do not re-run \`${check.command}\` unless you make further edits.`)
   return notice('Auto-verification passed', lines.join('\n'))
+}
+
+async function filterUnseenFiles<T extends { readonly resolvedPath: string; readonly isComplete: boolean; readonly content: string }>(
+  files: readonly T[],
+  known: ReturnType<typeof matchSessionKnownSources>,
+  signal: AbortSignal,
+): Promise<T[]> {
+  const unseen: T[] = []
+  for (const file of files) {
+    if (!known.hasKnownPath(file.resolvedPath)) {
+      unseen.push(file)
+      continue
+    }
+    if (file.isComplete) {
+      if (!known.matchesSource(file.resolvedPath, file.content)) unseen.push(file)
+      continue
+    }
+    const disk = await readFile(file.resolvedPath, { encoding: 'utf8', signal }).catch(() => undefined)
+    if (disk === undefined || !known.matchesSource(file.resolvedPath, disk)) unseen.push(file)
+  }
+  return unseen
 }
 
 function isReadOnlyPrompt(text: string): boolean {
@@ -281,9 +302,9 @@ export function registerInterStepFixLoop(ctx: Context, config: ResolvedFixLoopCo
       const sessionMessages = session.deriveMessages?.() ?? []
       const known = matchSessionKnownSources(sessionMessages, workspace)
 
-      const unseenImpls = localized.implFiles.filter((f) => !(f.isComplete && known.matchesSource(f.resolvedPath, f.content)))
-      const unseenRefs = localized.referenceFiles.slice(0, 4).filter((rf) => !(rf.isComplete && known.matchesSource(rf.resolvedPath, rf.content)))
-      const unseenTests = localized.testContextFiles.slice(0, 4).filter((tf) => !(tf.isComplete && known.hasCompleteTestFile(tf.resolvedPath)))
+      const unseenImpls = await filterUnseenFiles(localized.implFiles, known, signal)
+      const unseenRefs = await filterUnseenFiles(localized.referenceFiles.slice(0, 4), known, signal)
+      const unseenTests = localized.testContextFiles.slice(0, 4).filter((tf) => !known.hasCompleteTestFile(tf.resolvedPath))
       const includeAssertions = Boolean(needsFresh && localized.failingAssertions.length > 0)
 
       if (unseenImpls.length === 0 && unseenRefs.length === 0 && unseenTests.length === 0 && !includeAssertions) {
@@ -411,9 +432,9 @@ export function registerInterStepFixLoop(ctx: Context, config: ResolvedFixLoopCo
       if (signal.aborted) return decision
       const sessionMessages = session.deriveMessages?.() ?? []
       const known = matchSessionKnownSources(sessionMessages, workspace)
-      const unseenImpls = localized.implFiles.filter((f) => !(f.isComplete && known.matchesSource(f.resolvedPath, f.content)))
-      const unseenRefs = localized.referenceFiles.slice(0, 4).filter((rf) => !(rf.isComplete && known.matchesSource(rf.resolvedPath, rf.content)))
-      const unseenTests = localized.testContextFiles.slice(0, 4).filter((tf) => !(tf.isComplete && known.hasCompleteTestFile(tf.resolvedPath)))
+      const unseenImpls = await filterUnseenFiles(localized.implFiles, known, signal)
+      const unseenRefs = await filterUnseenFiles(localized.referenceFiles.slice(0, 4), known, signal)
+      const unseenTests = localized.testContextFiles.slice(0, 4).filter((tf) => !known.hasCompleteTestFile(tf.resolvedPath))
 
       if (unseenImpls.length > 0) {
         await observeFilesInSession(ctx, state.lastExec, unseenImpls.map((f) => f.resolvedPath), workspace)

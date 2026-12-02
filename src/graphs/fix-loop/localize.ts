@@ -815,7 +815,7 @@ export async function localizeFailures(options: {
         if (targetMeta && barrelMeta) {
           for (const st of barrelMeta.sourceTests) targetMeta.sourceTests.add(st)
         }
-      } else if (primaryImportRoots.has(implAbs)) {
+      } else if (primaryImportRoots.has(implAbs) && !sharedSuite) {
         addImpl(resolved, 2, 60, `imported by ${implRel}`)
       } else {
         addImpl(resolved, 3, 30, `imported by ${implRel}`)
@@ -942,7 +942,8 @@ export async function localizeFailures(options: {
     // For large (>700 line / >24KB) files without explicit stack line numbers, anchor deterministically using
     // symbols from THAT file's own failing test(s) first (preventing noisy unrelated test suites from crowding it out!).
     const preferWindowedStack = meta.tier >= 2 && meta.lines.length > 0 && lines.length > 100
-    const isComplete = !preferWindowedStack && lines.length <= MAX_FULL_IMPL_LINES
+    const preferWindowedCompiler = compilerErrorFiles.size >= 4 && compilerErrorFiles.has(absPath) && meta.lines.length > 0 && lines.length > 60
+    const isComplete = !preferWindowedStack && !preferWindowedCompiler && lines.length <= MAX_FULL_IMPL_LINES
       && text.length <= Math.min(budget, MAX_FULL_IMPL_CHARS)
     let windowSeeds: number[] = []
     if (!isComplete) {
@@ -997,8 +998,8 @@ export async function localizeFailures(options: {
   for (const [absPath, meta] of rankedImpls) {
     if (signal?.aborted) break
     if (selectedCandidates.length >= fileLimit) break
-    // Skip low-signal Tier-3 helper/type imports whenever multiple failing test suites already compete for slots
-    if (meta.tier === 3 && tier1Count >= 2 && testFileLines.size >= 2) continue
+    // Skip low-signal Tier-3 helper/type imports whenever multiple failing modules already compete for slots
+    if (meta.tier === 3 && ((tier1Count >= 2 && testFileLines.size >= 2) || sharedTestImports.size >= 3)) continue
     const text = await readNormalizedImplText(absPath)
     if (text === undefined || text.length === 0) continue
     selectedCandidates.push({ absPath, meta, demand: Math.min(text.length, MAX_FULL_IMPL_CHARS) })

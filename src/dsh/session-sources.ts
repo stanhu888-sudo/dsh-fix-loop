@@ -23,6 +23,7 @@ export function matchSessionKnownSources(
   messages: readonly Message[],
   cwd?: string,
 ): {
+  readonly hasKnownPath: (absPath: string) => boolean
   readonly matchesSource: (absPath: string, current: string) => boolean
   readonly hasCompleteTestFile: (relOrAbsPath: string) => boolean
 } {
@@ -161,6 +162,7 @@ export function matchSessionKnownSources(
   }
 
   return {
+    hasKnownPath: (absPath: string): boolean => sources.has(pathKey(resolve(absPath))),
     matchesSource: (absPath: string, current: string): boolean =>
       sources.get(pathKey(resolve(absPath))) === normalizeLogicalText(current),
     hasCompleteTestFile: (relOrAbsPath: string): boolean => {

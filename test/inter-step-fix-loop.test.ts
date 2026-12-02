@@ -468,6 +468,50 @@ describe('inter-step fix-loop state machine', () => {
     expect(text).not.toContain('<test_file path="test/math.test.js"')
   })
 
+  it('skips re-injecting already-read large files even when localization returns windowed excerpts', async () => {
+    const bigSrc = [
+      ...Array.from({ length: 720 }, (_, i) => `const filler_${i} = ${i}`),
+      'export function sum(a, b) {',
+      '  return a - b',
+      '}',
+      '',
+    ].join('\n')
+    const testSrc = [
+      "import test from 'node:test'",
+      "import assert from 'node:assert/strict'",
+      "import { sum } from '../src/big.js'",
+      "test('sum adds', () => assert.equal(sum(2, 3), 5))",
+      '',
+    ].join('\n')
+    const cwd = await makeTempWorkspace({
+      'package.json': JSON.stringify({ name: 'win-dedup', type: 'module' }),
+      'src/big.js': bigSrc,
+      'test/big.test.js': testSrc,
+    })
+
+    const initialMessages = [
+      ...makeToolExchange('r1', 'read', { file_path: join(cwd, 'src/big.js') }, makeNativeReadToolOutput(join(cwd, 'src/big.js'), bigSrc)),
+      ...makeToolExchange('r2', 'read', { file_path: join(cwd, 'test/big.test.js') }, makeNativeReadToolOutput(join(cwd, 'test/big.test.js'), testSrc)),
+    ]
+    const h = createHarness({ cwd, initialMessages })
+    await h.preStep(1, 'Fix failing test')
+
+    const initialFail = await runChecksSequentially(['node --test'], cwd, 20_000)
+    expect(initialFail.allPassed).toBe(false)
+    await h.postExecute(
+      'pwsh',
+      { command: 'node --test' },
+      initialFail.results[0]!.rawOutput,
+      { value: { exitCode: initialFail.results[0]!.exitCode ?? 1, cwd } },
+    )
+
+    // Both big.js (localized as windowed due to >700 lines) and big.test.js are already in session -> 0 injected messages!
+    const preload = await h.preStep(1)
+    expect(preload.kind).toBe('enter')
+    if (preload.kind !== 'enter') return
+    expect(preload.messages).toHaveLength(0)
+  })
+
   it('expands 2-hop deep context when an edit cycle makes no failure progress and enforces maxAutoVerifyCycles', async () => {
     const cwd = await makeTempWorkspace({
       'package.json': JSON.stringify({ name: 'deep-cycle', type: 'module' }),
